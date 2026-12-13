@@ -194,11 +194,11 @@ DyldSharedCache *dsc_init_from_path_premapped(const char *path, uint32_t premapS
     }
 
     struct dyld_cache_header *mainHeader = &mainFile->header;
-    if (!strncmp(mainHeader->magic, "dyld_v1  armv7", 14)) {
+    if (!strncmp(mainHeader->magic, "dyld_v1   armv7", 15)) {
         sharedCache->cputype = CPU_TYPE_ARM;
         sharedCache->cpusubtype = CPU_SUBTYPE_ARM_V7;
     }
-    else if (!strncmp(mainHeader->magic, "dyld_v1  arm64", 14)) {
+    else if (!strncmp(mainHeader->magic, "dyld_v1   arm64", 15)) {
         sharedCache->cputype = CPU_TYPE_ARM64;
         sharedCache->cpusubtype = CPU_SUBTYPE_ARM64_ALL;
     }
