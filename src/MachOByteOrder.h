@@ -135,7 +135,12 @@
     applier(cd, pageSize); \
     applier(cd, spare2); \
     applier(cd, scatterOffset); \
-    applier(cd, teamOffset);
+    applier(cd, teamOffset); \
+    applier(cd, spare3); \
+    applier(cd, codeLimit64); \
+    applier(cd, execSegBase); \
+    applier(cd, execSegLimit); \
+    applier(cd, execSegFlags);
 
 #define SEGMENT_COMMAND_APPLY_BYTE_ORDER(sc, applier) \
     applier(sc, cmd); \

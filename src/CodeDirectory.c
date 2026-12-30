@@ -13,13 +13,35 @@ void print_cdhash(cdhash_t cdhash)
     }
 }
 
+int cs_code_directory_get_size(int version)
+{
+    switch (version) {
+        case 0x20600: return offsetof(CS_CodeDirectory, end_0x20600);
+        case 0x20500: return offsetof(CS_CodeDirectory, end_0x20500);
+        case 0x20400: return offsetof(CS_CodeDirectory, end_0x20400);
+        case 0x20300: return offsetof(CS_CodeDirectory, end_0x20300);
+        case 0x20200: return offsetof(CS_CodeDirectory, end_0x20200);
+        case 0x20100: return offsetof(CS_CodeDirectory, end_0x20100);
+        case 0x20000: return offsetof(CS_CodeDirectory, end_0x20000);
+        default: return offsetof(CS_CodeDirectory, end_0x20000);
+    }
+}
+
+uint32_t csd_code_directory_get_version(CS_DecodedBlob *codeDirBlob)
+{
+    uint32_t version = 0;
+    csd_blob_read(codeDirBlob, offsetof(CS_CodeDirectory, version), sizeof(version), &version);
+    return BIG_TO_HOST(version);
+}
+
 void csd_code_directory_read_slot_hash(CS_DecodedBlob *codeDirBlob, MachO *macho, int slot, uint8_t *slotHashOut)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
-    csd_blob_read(codeDirBlob, codeDir.hashOffset + (slot * codeDir.hashSize), codeDir.hashSize, slotHashOut);
+    csd_blob_read(codeDirBlob, codeDir->hashOffset + (slot * codeDir->hashSize), codeDir->hashSize, slotHashOut);
 }
 
 bool code_directory_calculate_page_hash(CS_CodeDirectory *codeDir, MachO *macho, int slot, uint8_t *pageHashOut)
@@ -72,26 +94,28 @@ bool code_directory_calculate_page_hash(CS_CodeDirectory *codeDir, MachO *macho,
 
 bool csd_code_directory_verify_code_slot(CS_DecodedBlob *codeDirBlob, MachO *macho, int slot)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
-    uint8_t slotHash[codeDir.hashSize];
+    uint8_t slotHash[codeDir->hashSize];
     csd_code_directory_read_slot_hash(codeDirBlob, macho, slot, slotHash);
 
-    uint8_t pageHash[codeDir.hashSize];
-    if (!code_directory_calculate_page_hash(&codeDir, macho, slot, slotHash)) return false;
+    uint8_t pageHash[codeDir->hashSize];
+    if (!code_directory_calculate_page_hash(codeDir, macho, slot, slotHash)) return false;
 
-    return (memcmp(slotHash, pageHash, codeDir.hashSize) == 0);
+    return (memcmp(slotHash, pageHash, codeDir->hashSize) == 0);
 }
 
 bool csd_code_directory_verify_code_slots(CS_DecodedBlob *codeDirBlob, MachO *macho, int slot)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, HOST_TO_BIG_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
-    for (int i = 0; i < codeDir.nCodeSlots; i++) {
+    for (int i = 0; i < codeDir->nCodeSlots; i++) {
         if (!csd_code_directory_verify_code_slot(codeDirBlob, macho, i)) {
             return false;
         }
@@ -130,17 +154,6 @@ int cs_hash_type_to_length(int hashType)
     }
 }
 
-int cs_code_directory_get_size(int version) {
-    switch (version) {
-        case 0x20600: return 0x70;
-        case 0x20500: return 0x60;
-        case 0x20400: return 0x58;
-        case 0x20300: return 0x40;
-        // 0x20200 matches ChOma's CS_CodeDirectory structure
-        default: return 0x34;
-    }
-}
-
 const char* cs_slot_to_string(int slot)
 {
     switch (slot) {
@@ -173,38 +186,45 @@ const char* cs_slot_to_string(int slot)
 
 char *csd_code_directory_copy_identifier(CS_DecodedBlob *codeDirBlob, uint32_t *offsetOut)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
-    if (codeDir.identOffset == 0) return NULL;
+    if (codeDir->identOffset == 0) return NULL;
 
     char *identity = NULL;
-    csd_blob_read_string(codeDirBlob, codeDir.identOffset, &identity);
-    if (offsetOut) *offsetOut = codeDir.identOffset;
+    csd_blob_read_string(codeDirBlob, codeDir->identOffset, &identity);
+    if (offsetOut) *offsetOut = codeDir->identOffset;
     return identity;
 }
 
 char *csd_code_directory_copy_team_id(CS_DecodedBlob *codeDirBlob, uint32_t *offsetOut)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    uint32_t codeDirSize = cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob));
+    char codeDirData[codeDirSize];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
-    if (codeDir.version < 0x20200) return NULL;
-    if (codeDir.teamOffset == 0) return NULL;
+    if (codeDir->version < 0x20200) return NULL;
+    if (codeDir->teamOffset == 0) return NULL;
 
     char *teamId = NULL;
-    csd_blob_read_string(codeDirBlob, codeDir.teamOffset, &teamId);
-    if (offsetOut) *offsetOut = codeDir.teamOffset;
+    csd_blob_read_string(codeDirBlob, codeDir->teamOffset, &teamId);
+    if (offsetOut) *offsetOut = codeDir->teamOffset;
     return teamId;
 }
 
 int csd_code_directory_set_team_id(CS_DecodedBlob *codeDirBlob, char *newTeamID)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    uint32_t codeDirSize = cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob));
+    char codeDirData[codeDirSize];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
+
+    if (codeDir->version < 0x20200) return -1;
 
     size_t newTeamIDSize = strlen(newTeamID)+1;
 
@@ -220,42 +240,43 @@ int csd_code_directory_set_team_id(CS_DecodedBlob *codeDirBlob, char *newTeamID)
     }
 
     if (initalTeamOffset) {
-        codeDir.teamOffset = initalTeamOffset;
+        codeDir->teamOffset = initalTeamOffset;
     }
     else {
         uint32_t identityOffset = 0;
         char *identity = csd_code_directory_copy_identifier(codeDirBlob, &identityOffset);
         if (!identity) {
-            codeDir.teamOffset = cs_code_directory_get_size(codeDir.version);
+            codeDir->teamOffset = cs_code_directory_get_size(codeDir->version);
         } else {
-            codeDir.teamOffset = identityOffset + strlen(identity) + 1;
+            codeDir->teamOffset = identityOffset + strlen(identity) + 1;
             free(identity);
         }
     }
 
     // Insert new team ID
-    csd_blob_insert(codeDirBlob, codeDir.teamOffset, newTeamIDSize, newTeamID);
+    csd_blob_insert(codeDirBlob, codeDir->teamOffset, newTeamIDSize, newTeamID);
     shift += newTeamIDSize;
 
     // Shift other offsets as needed (Since we inserted data in the middle)
-    if (codeDir.hashOffset != 0 && codeDir.hashOffset > initalTeamOffset) {
-        codeDir.hashOffset += shift;
+    if (codeDir->hashOffset != 0 && codeDir->hashOffset > initalTeamOffset) {
+        codeDir->hashOffset += shift;
     }
-    if (codeDir.scatterOffset != 0 && codeDir.scatterOffset > initalTeamOffset) {
-        codeDir.scatterOffset += shift;
+    if (codeDir->scatterOffset != 0 && codeDir->scatterOffset > initalTeamOffset) {
+        codeDir->scatterOffset += shift;
     }
 
     // Write changes to codeDir struct
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, HOST_TO_BIG_APPLIER);
-    csd_blob_write(codeDirBlob, 0, sizeof(codeDir), &codeDir);
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, HOST_TO_BIG_APPLIER);
+    csd_blob_write(codeDirBlob, 0, sizeof(codeDirData), codeDir);
     return 0;
 }
 
 int csd_code_directory_set_identifier(CS_DecodedBlob *codeDirBlob, char *newIdentifier)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
     size_t newIdentifierSize = strlen(newIdentifier)+1;
 
@@ -270,36 +291,36 @@ int csd_code_directory_set_identifier(CS_DecodedBlob *codeDirBlob, char *newIden
     }
 
     if (initialIDOffset) {
-        codeDir.identOffset = initialIDOffset;
+        codeDir->identOffset = initialIDOffset;
     }
     else {
         uint32_t teamOffset = 0;
         char *team = csd_code_directory_copy_team_id(codeDirBlob, &teamOffset);
         if (!team) {
-            codeDir.identOffset = cs_code_directory_get_size(codeDir.version);
+            codeDir->identOffset = cs_code_directory_get_size(codeDir->version);
         } else {
-            codeDir.identOffset = teamOffset - strlen(team) + 1;
+            codeDir->identOffset = teamOffset - strlen(team) + 1;
             free(team);
         }
     }
 
     // Insert new identifier
-    csd_blob_insert(codeDirBlob, codeDir.identOffset, newIdentifierSize, newIdentifier);
+    csd_blob_insert(codeDirBlob, codeDir->identOffset, newIdentifierSize, newIdentifier);
     shift += newIdentifierSize;
 
     // Shift other offsets as needed (Since we inserted data in the middle)
-    if (codeDir.teamOffset != 0 && codeDir.teamOffset > initialIDOffset) {
-        codeDir.teamOffset += shift;
+    if (codeDir->teamOffset != 0 && codeDir->teamOffset > initialIDOffset) {
+        codeDir->teamOffset += shift;
     }
-    if (codeDir.hashOffset != 0 && codeDir.hashOffset > initialIDOffset) {
-        codeDir.hashOffset += shift;
+    if (codeDir->hashOffset != 0 && codeDir->hashOffset > initialIDOffset) {
+        codeDir->hashOffset += shift;
     }
-    if (codeDir.scatterOffset != 0 && codeDir.scatterOffset > initialIDOffset) {
-        codeDir.scatterOffset += shift;
+    if (codeDir->scatterOffset != 0 && codeDir->scatterOffset > initialIDOffset) {
+        codeDir->scatterOffset += shift;
     }
 
     // Write changes to codeDir struct
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, HOST_TO_BIG_APPLIER);
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, HOST_TO_BIG_APPLIER);
     csd_blob_write(codeDirBlob, 0, sizeof(codeDir), &codeDir);
     return 0;
 }
@@ -386,17 +407,18 @@ int csd_code_directory_calculate_hash(CS_DecodedBlob *codeDirBlob, void *cdhashO
 
 int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, bool printSlots, bool verifySlots)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(codeDir), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
     // Version 0x20000
     printf("Code directory:\n");
-    printf("\tMagic: 0x%X\n", codeDir.magic);
-    printf("\tLength: 0x%x\n", codeDir.length);
-    printf("\tVersion: 0x%x\n", codeDir.version);
-    printf("\tFlags: 0x%x\n", codeDir.flags);
-    printf("\tHash offset: 0x%x\n", codeDir.hashOffset);
+    printf("\tMagic: 0x%X\n", codeDir->magic);
+    printf("\tLength: 0x%x\n", codeDir->length);
+    printf("\tVersion: 0x%x\n", codeDir->version);
+    printf("\tFlags: 0x%x\n", codeDir->flags);
+    printf("\tHash offset: 0x%x\n", codeDir->hashOffset);
 
     uint32_t identifierOffset = 0;
     char *identifier = csd_code_directory_copy_identifier(codeDirBlob, &identifierOffset);
@@ -405,17 +427,21 @@ int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, 
         free(identifier);
     }
 
-    printf("\tNumber of special slots: %u\n", codeDir.nSpecialSlots);
-    printf("\tNumber of code slots: %u\n", codeDir.nCodeSlots);
-    printf("\tCode limit: 0x%x\n", codeDir.codeLimit);
-    printf("\tHash size: 0x%x\n", codeDir.hashSize);
-    printf("\tHash type: %s\n", cs_hash_type_to_string(codeDir.hashType));
-    printf("\tPlatform: %d\n", codeDir.platform);
-    printf("\tPage size: 0x%x\n", codeDir.pageSize);
+    printf("\tNumber of special slots: %u\n", codeDir->nSpecialSlots);
+    printf("\tNumber of code slots: %u\n", codeDir->nCodeSlots);
+    printf("\tCode limit: 0x%x\n", codeDir->codeLimit);
+    printf("\tHash size: 0x%x\n", codeDir->hashSize);
+    printf("\tHash type: %s\n", cs_hash_type_to_string(codeDir->hashType));
+    printf("\tPlatform: %d\n", codeDir->platform);
+    printf("\tPage size: 0x%x\n", codeDir->pageSize);
 
     // Version 0x20100
-    if (codeDir.version >= 0x20100) {
-        printf("\tScatter offset: 0x%x\n", codeDir.scatterOffset);
+    if (codeDir->version >= 0x20100) {
+        printf("\tScatter offset: 0x%x\n", codeDir->scatterOffset);
+    }
+
+    // Version 0x20200
+    if (codeDir->version >= 0x20200) {
         uint32_t teamOffset = 0;
         char *teamId = csd_code_directory_copy_team_id(codeDirBlob, &teamOffset);
         if (teamId) {
@@ -424,24 +450,36 @@ int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, 
         }
     }
 
+    // Version 0x20300
+    if (codeDir->version >= 0x20300) {
+        printf("\tCode limit (64-bit): 0x%llx\n", codeDir->codeLimit64);
+    }
+
+    // Version 0x20400
+    if (codeDir->version >= 0x20400) {
+        printf("\tExec Segment Base: %#llx\n", codeDir->execSegBase);
+        printf("\tExec Segment Limit: %#llx\n", codeDir->execSegLimit);
+        printf("\tExec Segment Flags: %#llx\n", codeDir->execSegFlags);
+    }
+
     printf("\n");
     bool codeSlotsCorrect = true;
     bool needsNewline = false;
 
-    for (int64_t i = -((int64_t)codeDir.nSpecialSlots); i < (int64_t)codeDir.nCodeSlots; i++) {
+    for (int64_t i = -((int64_t)codeDir->nSpecialSlots); i < (int64_t)codeDir->nCodeSlots; i++) {
         // Read slot
-        uint8_t slotHash[codeDir.hashSize];
+        uint8_t slotHash[codeDir->hashSize];
         csd_code_directory_read_slot_hash(codeDirBlob, macho, i, slotHash);
         if (printSlots || verifySlots) {
             // Print the slot number
             needsNewline = true;
             printf("%s%lld: ", i < 0 ? "" : " ",  i);
 
-            print_hash(slotHash, codeDir.hashSize);
+            print_hash(slotHash, codeDir->hashSize);
 
             // Check if hash is just zeroes
             bool isZero = true;
-            for (int j = 0; j < codeDir.hashSize; j++) {
+            for (int j = 0; j < codeDir->hashSize; j++) {
                 if (slotHash[j] != 0) {
                     isZero = false;
                     break;
@@ -449,7 +487,7 @@ int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, 
             }
 
             // TrollStore TODO: Validate that hashes are correct
-            // validateHashes(macho, specialSlots, codeDir.nSpecialSlots * codeDir.hashSize);
+            // validateHashes(macho, specialSlots, codeDir->nSpecialSlots * codeDir->hashSize);
             // Don't print the slot name if the hash is just zeroes
             if (!isZero) {
                 // Print the special slot name (if applicable)
@@ -458,12 +496,12 @@ int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, 
         }
 
         if (verifySlots && i >= 0) {
-            uint8_t pageHash[codeDir.hashSize];
+            uint8_t pageHash[codeDir->hashSize];
             needsNewline = true;
             bool correct = false;
-            bool calcWorked = code_directory_calculate_page_hash(&codeDir, macho, i, pageHash);
+            bool calcWorked = code_directory_calculate_page_hash(codeDir, macho, i, pageHash);
             if (calcWorked) {
-                correct = (memcmp(slotHash, pageHash, codeDir.hashSize) == 0);
+                correct = (memcmp(slotHash, pageHash, codeDir->hashSize) == 0);
             }
 
             if (correct) {
@@ -476,7 +514,7 @@ int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, 
                 }
                 else {
                     printf(" ❌  (should be: ");
-                    print_hash(pageHash, codeDir.hashSize);
+                    print_hash(pageHash, codeDir->hashSize);
                     printf(")");
                 }
             }
@@ -505,14 +543,15 @@ int csd_code_directory_print_content(CS_DecodedBlob *codeDirBlob, MachO *macho, 
 }
 
 int csd_code_directory_update_special_slots(CS_DecodedBlob *codeDirBlob, CS_DecodedBlob *xmlEntitlements, CS_DecodedBlob *derEntitlements, CS_DecodedBlob *requirements) {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(CS_CodeDirectory), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
     int hashLen = 0;
     unsigned char *(*hashFunc)(const void *data, CC_LONG len, unsigned char *md) = NULL;
 
-    switch (codeDir.hashType) {
+    switch (codeDir->hashType) {
         case CS_HASHTYPE_SHA160_160:
             hashLen = CC_SHA1_DIGEST_LENGTH;
             hashFunc = CC_SHA1;
@@ -530,22 +569,22 @@ int csd_code_directory_update_special_slots(CS_DecodedBlob *codeDirBlob, CS_Deco
             break;
     }
     if (!hashLen) {
-        printf("Error: unknown hash type (%d)\n", codeDir.hashType);
+        printf("Error: unknown hash type (%d)\n", codeDir->hashType);
     }
 
-    for (int i = 1; i <= codeDir.nSpecialSlots; i++) {
+    for (int i = 1; i <= codeDir->nSpecialSlots; i++) {
         uint8_t newHash[hashLen];
-        uint32_t hashOffset = codeDir.hashOffset - (i * codeDir.hashSize);
+        uint32_t hashOffset = codeDir->hashOffset - (i * codeDir->hashSize);
         if (xmlEntitlements && i == CSSLOT_ENTITLEMENTS) {
             // XXX: memory_stream_get_raw_pointer only works for buffered streams
             hashFunc(memory_stream_get_raw_pointer(xmlEntitlements->stream), memory_stream_get_size(xmlEntitlements->stream), newHash);
-            csd_blob_write(codeDirBlob, hashOffset, codeDir.hashSize, newHash);
+            csd_blob_write(codeDirBlob, hashOffset, codeDir->hashSize, newHash);
         } else if (derEntitlements && i == CSSLOT_DER_ENTITLEMENTS) {
             hashFunc(memory_stream_get_raw_pointer(derEntitlements->stream), memory_stream_get_size(derEntitlements->stream), newHash);
-            csd_blob_write(codeDirBlob, hashOffset, codeDir.hashSize, newHash);
+            csd_blob_write(codeDirBlob, hashOffset, codeDir->hashSize, newHash);
         } else if (requirements && i == CSSLOT_REQUIREMENTS) {
             hashFunc(memory_stream_get_raw_pointer(requirements->stream), memory_stream_get_size(requirements->stream), newHash);
-            csd_blob_write(codeDirBlob, hashOffset, codeDir.hashSize, newHash);
+            csd_blob_write(codeDirBlob, hashOffset, codeDir->hashSize, newHash);
         }
     }
 
@@ -554,43 +593,76 @@ int csd_code_directory_update_special_slots(CS_DecodedBlob *codeDirBlob, CS_Deco
 
 int csd_code_directory_update_code_slots(CS_DecodedBlob *codeDirBlob, MachO *macho)
 {
-    CS_CodeDirectory codeDir;
-    csd_blob_read(codeDirBlob, 0, sizeof(CS_CodeDirectory), &codeDir);
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&codeDir, BIG_TO_HOST_APPLIER);
+    char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+    csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
 
     // since this function is only for updating the hashes
     // we make the assumption here that the nPages of the existing code directory is correct
     // TODO: maybe check that nCodeSlots lines up with what we expect
     
-    for (uint32_t slotIdx = 0; slotIdx < codeDir.nCodeSlots; slotIdx++) {
+    for (uint32_t slotIdx = 0; slotIdx < codeDir->nCodeSlots; slotIdx++) {
         // Calculate hash
-        uint8_t pageHash[codeDir.hashSize];
-        if (!code_directory_calculate_page_hash(&codeDir, macho, slotIdx, pageHash)) {
+        uint8_t pageHash[codeDir->hashSize];
+        if (!code_directory_calculate_page_hash(codeDir, macho, slotIdx, pageHash)) {
             return -1;
         }
 
         // Write hash to CodeDirectory
-        uint32_t offsetOfBlobToReplace = codeDir.hashOffset + (slotIdx * codeDir.hashSize);
-        csd_blob_write(codeDirBlob, offsetOfBlobToReplace, codeDir.hashSize, pageHash);
+        uint32_t offsetOfBlobToReplace = codeDir->hashOffset + (slotIdx * codeDir->hashSize);
+        csd_blob_write(codeDirBlob, offsetOfBlobToReplace, codeDir->hashSize, pageHash);
     }
 
     return 0;
 }
 
+uint64_t csd_code_directory_get_execsegflags(CS_DecodedBlob *codeDirBlob)
+{
+    uint32_t version = csd_code_directory_get_version(codeDirBlob);
+    if (version >= 0x20400) {
+        char codeDirData[cs_code_directory_get_size(version)];
+        csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+        CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+        CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
+
+        return codeDir->execSegFlags;
+    }
+    return 0;
+}
+
+void csd_code_directory_set_execsegflags(CS_DecodedBlob *codeDirBlob, uint64_t flags)
+{
+    if (csd_code_directory_get_version(codeDirBlob) >= 0x20400) {
+        char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];
+        csd_blob_read(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+        CS_CodeDirectory *codeDir = (CS_CodeDirectory *)codeDirData;
+        CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, BIG_TO_HOST_APPLIER);
+
+        codeDir->execSegFlags = flags;
+
+        CODE_DIRECTORY_APPLY_BYTE_ORDER(codeDir, HOST_TO_BIG_APPLIER);
+        csd_blob_write(codeDirBlob, 0, sizeof(codeDirData), codeDirData);
+    }
+}
+
 CS_DecodedBlob *csd_code_directory_init(MachO *macho, int hashType, bool alternate) {
-    CS_CodeDirectory newCodeDir = { 0 };
-    memset(&newCodeDir, 0, sizeof(CS_CodeDirectory));
-    newCodeDir.magic = CSMAGIC_CODEDIRECTORY;
-    newCodeDir.version = 0x20200;
+
+    uint32_t newCodeDirVersion = 0x20200;
+    char newCodeDirData[cs_code_directory_get_size(newCodeDirVersion)];
+    memset(newCodeDirData, 0, sizeof(newCodeDirData));
+    CS_CodeDirectory *newCodeDir = (CS_CodeDirectory *)newCodeDirData;
+    newCodeDir->magic = CSMAGIC_CODEDIRECTORY;
+    newCodeDir->version = 0x20200;
 
     // Default values
-    newCodeDir.nSpecialSlots = 7; // Only go down to DER entitlements hash
-    newCodeDir.hashType = hashType;
-    newCodeDir.hashSize = cs_hash_type_to_length(hashType);
-    newCodeDir.pageSize = 0xC; // 0x4000
-    newCodeDir.hashOffset = sizeof(CS_CodeDirectory) + (newCodeDir.nSpecialSlots * newCodeDir.hashSize);
+    newCodeDir->nSpecialSlots = 7; // Only go down to DER entitlements hash
+    newCodeDir->hashType = hashType;
+    newCodeDir->hashSize = cs_hash_type_to_length(hashType);
+    newCodeDir->pageSize = 0xC; // 0x4000
+    newCodeDir->hashOffset = sizeof(newCodeDirData) + (newCodeDir->nSpecialSlots * newCodeDir->hashSize);
 
-    newCodeDir.nCodeSlots = (int)(align_to_size(memory_stream_get_size(macho->stream), 0x1000) / 0x1000);
+    newCodeDir->nCodeSlots = (int)(align_to_size(memory_stream_get_size(macho->stream), 0x1000) / 0x1000);
 
     // Code limit
     // This is everything up to the FADE0CC0 magic
@@ -598,12 +670,12 @@ CS_DecodedBlob *csd_code_directory_init(MachO *macho, int hashType, bool alterna
     CS_DecodedBlob *blob = malloc(sizeof(CS_DecodedBlob));
     blob->type = alternate ? CSSLOT_ALTERNATE_CODEDIRECTORIES : CSSLOT_CODEDIRECTORY;
 
-    int finalLength = sizeof(CS_CodeDirectory) + (newCodeDir.nSpecialSlots * newCodeDir.hashSize) + (newCodeDir.nCodeSlots * newCodeDir.hashSize);
-    newCodeDir.length = finalLength;
-    CODE_DIRECTORY_APPLY_BYTE_ORDER(&newCodeDir, HOST_TO_BIG_APPLIER);
+    int finalLength = sizeof(newCodeDirData) + (newCodeDir->nSpecialSlots * newCodeDir->hashSize) + (newCodeDir->nCodeSlots * newCodeDir->hashSize);
+    newCodeDir->length = finalLength;
+    CODE_DIRECTORY_APPLY_BYTE_ORDER(newCodeDir, HOST_TO_BIG_APPLIER);
     void *buffer = malloc(finalLength);
     memset(buffer, 0, finalLength);
-    memcpy(buffer, &newCodeDir, sizeof(CS_CodeDirectory));
+    memcpy(buffer, newCodeDir, sizeof(newCodeDirData));
     
     blob->stream = buffered_stream_init_from_buffer(buffer, finalLength, BUFFERED_STREAM_FLAG_AUTO_EXPAND);
 
