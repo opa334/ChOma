@@ -8,6 +8,9 @@
 #include <mach-o/fat.h>
 #include <sys/stat.h>
 
+#define FAT_OPEN_WRITABLE (1 << 0)
+#define FAT_OPEN_CREATE   (1 << 1)
+
 #include "MemoryStream.h"
 typedef struct MachO MachO;
 typedef struct DyldSharedCache DyldSharedCache;
@@ -18,9 +21,10 @@ typedef struct DyldSharedCacheImage DyldSharedCacheImage;
 typedef struct Fat
 {
     MemoryStream *stream;
+
+    MemoryStream *headerStream;
     MachO **slices;
     uint32_t slicesCount;
-    int fileDescriptor;
 } Fat;
 
 int fat_read_at_offset(Fat *fat, uint64_t offset, size_t size, void *outBuf);
@@ -34,7 +38,7 @@ Fat *fat_init_from_memory_stream(MemoryStream *stream);
 Fat *fat_dsc_init_from_memory_stream(MemoryStream *stream, DyldSharedCache *containingCache, DyldSharedCacheImage *cacheImage);
 
 // Initialise a FAT structure using the path to the file
-Fat *fat_init_from_path(const char *filePath);
+Fat *fat_init_from_path(const char *filePath, int flags);
 
 // Find macho with cputype and cpusubtype in Fat, returns NULL if not found
 MachO *fat_find_slice(Fat *fat, cpu_type_t cputype, cpu_subtype_t cpusubtype);

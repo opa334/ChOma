@@ -135,10 +135,7 @@ PFSection *pfsec_init_from_macho(MachO *macho, const char *filesetEntryId, const
     if (pfSection) {
         pfSection->cache = NULL;
 
-        MemoryStream *stream = memory_stream_softclone(macho->stream);
-        memory_stream_trim(stream, pfSection->info.fileoff, memory_stream_get_size(stream) - (pfSection->info.fileoff + pfSection->info.size));
-
-        pfSection->stream = stream;
+        pfSection->stream = memory_stream_create_substream(macho->stream, pfSection->info.fileoff, pfSection->info.size);
         pfSection->macho = macho;
     }
 
@@ -437,7 +434,7 @@ bool pfsec_contains_vmaddr(PFSection *section, uint64_t addr)
 void pfsec_free(PFSection *section)
 {   
     if (section->stream) {
-        memory_stream_free(section->stream);
+        memory_stream_release(section->stream);
     }
     pfsec_set_cached(section, false);
     free(section);

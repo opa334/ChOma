@@ -1,5 +1,6 @@
 #include <mach-o/fat.h>
 #include <stdbool.h>
+#include <sys/param.h>
 
 #include "Fat.h"
 #include "MachO.h"
@@ -7,10 +8,16 @@
 
 #include "FileStream.h"
 #include "MemoryStream.h"
+#include "MemorySubstream.h"
 
 int fat_read_at_offset(Fat *fat, uint64_t offset, size_t size, void *outBuf)
 {
     return memory_stream_read(fat->stream, offset, size, outBuf);
+}
+
+int fat_write_at_offset(Fat *fat, uint64_t offset, size_t size, const void *inBuf)
+{
+    return memory_stream_write(fat->stream, offset, size, inBuf);
 }
 
 MemoryStream *fat_get_stream(Fat *fat)
@@ -23,34 +30,21 @@ int fat_parse_slices(Fat *fat)
     // Get size of file
     size_t fileSize = memory_stream_get_size(fat->stream);
     if (fileSize == MEMORY_STREAM_SIZE_INVALID) {
-        printf("Error: Failed to parse fat slices, memory_stream_get_size returned MEMORY_STREAM_SIZE_INVALID\n");
         return -1;
     }
 
-    // Read the fat header
-    struct fat_header fatHeader;
-    fat_read_at_offset(fat, 0, sizeof(fatHeader), &fatHeader);
-    FAT_HEADER_APPLY_BYTE_ORDER(&fatHeader, BIG_TO_HOST_APPLIER);
-
-    // Check if the file is a fat file
-    if (fatHeader.magic == FAT_MAGIC || fatHeader.magic == FAT_MAGIC_64) {
-        //printf("Fat header found! Magic: 0x%x.\n", fatHeader.magic);
-        bool is64 = fatHeader.magic == FAT_MAGIC_64;
-
-        // Sanity check the number of MachOs
-        if (fatHeader.nfat_arch > 5 || fatHeader.nfat_arch < 1) {
-            printf("Error: invalid number of MachO slices (%d), this likely means you are not using an iOS MachO.\n", fatHeader.nfat_arch);
-            return -1;
-        }
+    if (memory_stream_get_size(fat->headerStream) >= 0) {
+        struct fat_header fatHeader;
+        memory_stream_read(fat->headerStream, 0, sizeof(fatHeader), &fatHeader);
+        FAT_HEADER_APPLY_BYTE_ORDER(&fatHeader, BIG_TO_HOST_APPLIER);
 
         fat->slicesCount = fatHeader.nfat_arch;
-        fat->slices = malloc(sizeof(MachO*) * fat->slicesCount);
-        memset(fat->slices, 0, sizeof(MachO*) * fat->slicesCount);
+        fat->slices = malloc(sizeof(MachO *) * fat->slicesCount);
+        memset(fat->slices, 0, sizeof(MachO *) * fat->slicesCount);
 
-        // Iterate over all machOs
         for (uint32_t i = 0; i < fatHeader.nfat_arch; i++)  {
             struct fat_arch_64 arch64 = {0};
-            if (is64) {
+            if (fatHeader.magic == FAT_MAGIC_64) {
                 // Read the arch descriptor
                 fat_read_at_offset(fat, sizeof(struct fat_header) + i * sizeof(arch64), sizeof(arch64), &arch64);
                 FAT_ARCH_64_APPLY_BYTE_ORDER(&arch64, BIG_TO_HOST_APPLIER);
@@ -72,38 +66,31 @@ int fat_parse_slices(Fat *fat)
                 };
             }
 
-            MemoryStream *machOStream = memory_stream_softclone(fat->stream);
-            int r = memory_stream_trim(machOStream, arch64.offset, fileSize - (arch64.offset + arch64.size));
-            if (r == 0) {
-                fat->slices[i] = macho_init(machOStream, arch64);
-                if (!fat->slices[i]) return -1;
+            MemoryStream *machOStream = memory_stream_create_substream(fat->stream, arch64.offset, arch64.size);
+            if (machOStream) {
+                MachO *machoSlice = macho_init_from_fat_substream(fat, &arch64, machOStream);
+                if (!machoSlice) return -1;
+                fat->slices[i] = machoSlice;
             }
         }
-    } else {
-        // Not Fat? Parse single slice
-
+    }
+    else {
         fat->slicesCount = 1;
         fat->slices = malloc(sizeof(MachO) * fat->slicesCount);
         memset(fat->slices, 0, sizeof(MachO) * fat->slicesCount);
 
-        MemoryStream *machOStream = memory_stream_softclone(fat->stream);
+        MemoryStream *machOStream = memory_stream_create_substream(fat->headerStream, 0, fileSize);
 
         struct mach_header machHeader;
         memory_stream_read(machOStream, 0, sizeof(machHeader), &machHeader);
         MACH_HEADER_APPLY_BYTE_ORDER(&machHeader, LITTLE_TO_HOST_APPLIER);
 
-        struct fat_arch_64 singleArch = {0};
-        singleArch.cpusubtype = machHeader.cpusubtype;
-        singleArch.cputype = machHeader.cputype;
-        singleArch.offset = 0;
-        singleArch.size = fileSize;
-        singleArch.align = 0x4000;
-
-        MachO *singleSlice = macho_init(machOStream, singleArch);
+        MachO *singleSlice = macho_init_from_memory_stream(machOStream);
+        memory_stream_release(machOStream);
         if (!singleSlice) return -1;
         fat->slices[0] = singleSlice;
     }
-    //printf("Found %u MachO slice%s\n", fat->slicesCount, fat->slicesCount > 1 ? "s." : ".");
+
     return 0;
 }
 
@@ -148,8 +135,55 @@ void fat_free(Fat *fat)
         }
         free(fat->slices);
     }
-    if (fat->stream) memory_stream_free(fat->stream);
+    if (fat->stream) memory_stream_release(fat->stream);
     free(fat);
+}
+
+
+int fat_will_change_size(void *owner, struct s_MemoryStream *stream, size_t sizeDelta)
+{
+    return 0;
+}
+
+void fat_did_change_size(void *owner, struct s_MemoryStream *stream, size_t sizeDelta)
+{
+    Fat *fat = (Fat *)owner;
+    if (!fat->headerStream) return;
+
+    struct fat_header fatHeader;
+    if (memory_stream_read(fat->headerStream, 0, sizeof(fatHeader), &fatHeader) != 0) return;
+    FAT_HEADER_APPLY_BYTE_ORDER(&fatHeader, BIG_TO_HOST_APPLIER);
+
+    for (int i = 0; i < fat->slicesCount; i++) {
+        MachO *sliceMachO = fat->slices[i];
+        MemoryStream *sliceMachOStream = macho_get_stream(sliceMachO);
+
+        uint64_t sliceOffset = 0;
+        size_t sliceSize = 0;
+        memory_substream_get_bounds(sliceMachOStream, &sliceOffset, &sliceSize);
+
+        // Update fat header based on updated substream ranges
+        if (fatHeader.magic == FAT_MAGIC_64) {
+            struct fat_arch_64 archDescriptor;
+            uint64_t archDescriptorOff = sizeof(fatHeader) + sizeof(archDescriptor) * i;
+            memory_stream_read(fat->headerStream, archDescriptorOff, sizeof(archDescriptor), &archDescriptor);
+            FAT_ARCH_64_APPLY_BYTE_ORDER(&archDescriptor, BIG_TO_HOST_APPLIER);
+            archDescriptor.offset = sliceOffset;
+            archDescriptor.size = sliceSize;
+            FAT_ARCH_64_APPLY_BYTE_ORDER(&archDescriptor, HOST_TO_BIG_APPLIER);
+            memory_stream_write(fat->headerStream, archDescriptorOff, sizeof(archDescriptor), &archDescriptor);
+        }
+        else if (fatHeader.magic == FAT_MAGIC) {
+            struct fat_arch archDescriptor;
+            uint64_t archDescriptorOff = sizeof(fatHeader) + sizeof(archDescriptor) * i;
+            memory_stream_read(fat->headerStream, archDescriptorOff, sizeof(archDescriptor), &archDescriptor);
+            FAT_ARCH_APPLY_BYTE_ORDER(&archDescriptor, BIG_TO_HOST_APPLIER);
+            archDescriptor.offset = (uint32_t)sliceOffset;
+            archDescriptor.size = (uint32_t)sliceSize;
+            FAT_ARCH_APPLY_BYTE_ORDER(&archDescriptor, HOST_TO_BIG_APPLIER);
+            memory_stream_write(fat->headerStream, archDescriptorOff, sizeof(archDescriptor), &archDescriptor);
+        }
+    }
 }
 
 Fat *fat_init_from_memory_stream(MemoryStream *stream)
@@ -158,16 +192,26 @@ Fat *fat_init_from_memory_stream(MemoryStream *stream)
     if (!fat) return NULL;
     memset(fat, 0, sizeof(Fat));
 
-    fat->stream = stream;
+    fat->stream = memory_stream_retain(stream);
+    memory_stream_register_for_size_changes(stream, fat_will_change_size, fat_did_change_size, fat);
+
+    struct fat_header fatHeader;
+    if (fat_read_at_offset(fat, 0, sizeof(fatHeader), &fatHeader) != 0) goto fail;
+    FAT_HEADER_APPLY_BYTE_ORDER(&fatHeader, BIG_TO_HOST_APPLIER);
+
+    if (fatHeader.magic == FAT_MAGIC || fatHeader.magic == FAT_MAGIC_64) {
+        size_t archSize = fatHeader.magic == FAT_MAGIC_64 ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
+        fat->headerStream = memory_stream_create_substream(stream, 0, sizeof(struct fat_header) + fatHeader.nfat_arch * archSize);
+    }
+    else {
+        fat->headerStream = memory_stream_create_substream(stream, 0, 0);
+    }
 
     if (fat_parse_slices(fat) != 0) goto fail;
 
-    //size_t size = memory_stream_get_size(fat->stream);
-    //printf("File size 0x%zx bytes, MachO slice count %u.\n", size, fat->slicesCount);
     return fat;
 
 fail:
-    fat->stream = NULL; // The Fat only "owns" the stream when this function does not fail
     fat_free(fat);
     return NULL;
 }
@@ -184,36 +228,46 @@ Fat *fat_dsc_init_from_memory_stream(MemoryStream *stream, DyldSharedCache *cont
     return fat;
 }
 
-Fat *fat_init_from_path(const char *filePath)
+Fat *fat_init_from_path(const char *filePath, int flags)
 {
-    MemoryStream *stream = file_stream_init_from_path(filePath, 0, FILE_STREAM_SIZE_AUTO, 0);
+    int fileStreamFlags = 0;
+    if (flags & FAT_OPEN_CREATE) {
+        fileStreamFlags |= 0; //TODO
+    }
+    if (flags & FAT_OPEN_WRITABLE) {
+        fileStreamFlags |= FILE_STREAM_FLAG_WRITABLE;
+    }
+
+    MemoryStream *stream = file_stream_init_from_path(filePath, fileStreamFlags);
     if (stream) {
         Fat *fat = fat_init_from_memory_stream(stream);
-        if (!fat) {
-            memory_stream_free(stream);
-        }
+        memory_stream_release(stream);
         return fat;
     }
     return NULL;
 }
 
-Fat *fat_create_for_macho_array(char *firstInputPath, MachO **machoArray, int machoArrayCount) {
-    Fat *fat = fat_init_from_path(firstInputPath);
-    for (int i = 1; i < machoArrayCount; i++) {
-        if (fat_add_macho(fat, machoArray[i]) != 0) {
-            printf("Error: failed to add MachO to Fat.\n");
-            fat_free(fat);
-            return NULL;
-        }
-    }
-    return fat;
-}
-
-int fat_add_macho(Fat *fat, MachO *macho)
+int fat_add_macho_slice(Fat *fat, struct fat_arch_64 *archDescriptor, MachO *macho)
 {
     fat->slicesCount++;
     fat->slices = realloc(fat->slices, sizeof(MachO*) * fat->slicesCount);
-    if (!fat->slices) return -1;
-    fat->slices[fat->slicesCount - 1] = macho;
+
+    MemoryStream *fatStream = fat_get_stream(fat);
+    MemoryStream *machoStream = macho_get_stream(macho);
+    
+    uint64_t alignment = 1 << archDescriptor->align;
+    uint64_t fatSize = memory_stream_get_size(fatStream);
+
+    uint64_t machOStartInFat = roundup(fatSize, alignment);
+    uint64_t machoSize = memory_stream_get_size(machoStream);
+
+    uint64_t alignmentPadding = machOStartInFat - fatSize;
+    memory_stream_expand(fatStream, 0, alignmentPadding + machoSize);
+    memory_stream_copy_data(machoStream, 0, fatStream, machOStartInFat, machoSize);
+
+    MemoryStream *machoSubstream = memory_stream_create_substream(fatStream, machOStartInFat, machoSize);
+    MachO *machOToAdd = macho_init_from_fat_substream(fat, archDescriptor, machoSubstream);
+
+    fat->slices[fat->slicesCount - 1] = machOToAdd;
     return 0;
 }

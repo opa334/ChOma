@@ -26,58 +26,23 @@
 #define CPU_SUBTYPE_ARM64E_ABI_V2 0x80000000
 #ifndef DISABLE_SIGNING
 
-char *extract_preferred_slice(const char *fatPath)
+MachO* get_preferred_slice_fallback(Fat *fat)
 {
-    Fat *fat = fat_init_from_path(fatPath);
-    if (!fat) return NULL;
-    MachO *macho = fat_find_preferred_slice(fat);
-
-#if TARGET_OS_MAC && !TARGET_OS_IPHONE
+    // Check for arm64v8 first
+    MachO *macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_V8);
     if (!macho) {
-        // Check for arm64v8 first
-        macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_V8);
+        // If that fails, check for regular arm64
+        macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL);
         if (!macho) {
-            // If that fails, check for regular arm64
-            macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL);
+            // If that fails, check for arm64e with ABI v2
+            macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_ARM64E_ABI_V2);
             if (!macho) {
-                // If that fails, check for arm64e with ABI v2
-                macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_ARM64E_ABI_V2);
-                if (!macho) {
-                    // If that fails, check for arm64e
-                    macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E);
-                    if (!macho) {
-                        fat_free(fat);
-                        return NULL;
-                    }
-                }
+                // If that fails, check for arm64e
+                macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E);
             }
         }
     }
-#else
-    if (!macho) {
-        fat_free(fat);
-        return NULL;
-    }
-#endif // TARGET_OS_MAC && !TARGET_OS_IPHONE
-
-    // Only re-sign MH_EXECUTE, MH_DYLIB, and MH_BUNDLE
-    if (macho->machHeader.filetype != MH_EXECUTE && macho->machHeader.filetype != MH_DYLIB && macho->machHeader.filetype != MH_BUNDLE) {
-        printf("Error: MachO is not an executable, dynamic library, or bundle! This is an unsupported MachO type for code-signing.\n");
-        fat_free(fat);
-        return NULL;
-    }
-    
-    char *temp = strdup("/tmp/XXXXXX");
-    int fd = mkstemp(temp);
-
-    MemoryStream *outStream = file_stream_init_from_path(temp, 0, 0, FILE_STREAM_FLAG_WRITABLE | FILE_STREAM_FLAG_AUTO_EXPAND);
-    MemoryStream *machoStream = macho_get_stream(macho);
-    memory_stream_copy_data(machoStream, 0, outStream, 0, memory_stream_get_size(machoStream));
-
-    fat_free(fat);
-    memory_stream_free(outStream);
-    close(fd);
-    return temp;
+    return macho;
 }
 
 int extract_blobs(CS_SuperBlob *superBlob, const char *dir)
@@ -147,29 +112,27 @@ void print_usage(const char *self)
 
 int extract_signature_blob_and_code_directory_from_binary(const char *inputPath, void **sigBlob, size_t *sigBlobLen, void **codeDirectoryBlob, size_t *codeDirectoryBlobLen)
 {
-    char *appStoreSlice = extract_preferred_slice(inputPath);
-    if (!appStoreSlice) {
-        printf("Error: failed to extract preferred slice!\n");
-        return -1;
-    }
+    Fat *appStoreFat = fat_init_from_path(inputPath, 0);
+    if (!appStoreFat) return -1;
 
-    MachO *macho = macho_init_for_writing(appStoreSlice);
-    if (!macho) {
-        free(appStoreSlice);
-        return -1;
-    }
+    MachO *appStoreMachO = NULL;
+#if TARGET_OS_IPHONE
+    appStoreMachO = fat_find_preferred_slice(appStoreFat);
+#else
+    appStoreMachO = get_preferred_slice_fallback(appStoreFat);
+#endif
 
-    if (!macho_is_encrypted(macho)) {
+    if (!appStoreMachO) return -1;
+
+    if (!macho_is_encrypted(appStoreMachO)) {
         printf("Error: MachO must be an encrypted App Store binary!\n");
-        macho_free(macho);
-        free(appStoreSlice);
+        fat_free(appStoreFat);
         return 2;
     }
 
-    CS_SuperBlob *superblob = macho_read_code_signature(macho);
+    CS_SuperBlob *superblob = macho_read_code_signature(appStoreMachO);
     if (!superblob) {
         printf("Error: no code signature found, please fake-sign the binary at minimum before running the bypass.\n");
-        free(appStoreSlice);
         return -1;
     }
 
@@ -177,7 +140,7 @@ int extract_signature_blob_and_code_directory_from_binary(const char *inputPath,
     CS_DecodedBlob *signatureBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_SIGNATURESLOT, NULL);
     if (!signatureBlob) {
         printf("Error: no signature blob found!\n");
-        free(appStoreSlice);
+        fat_free(appStoreFat);
         return -1;
     }
 
@@ -188,14 +151,14 @@ int extract_signature_blob_and_code_directory_from_binary(const char *inputPath,
     CS_DecodedBlob *codeDirectory = csd_superblob_find_blob(decodedSuperblob, CSSLOT_CODEDIRECTORY, NULL);
     if (!codeDirectory) {
         printf("Error: no code directory found!\n");
-        free(appStoreSlice);
+        fat_free(appStoreFat);
         return -1;
     }
 
     CS_DecodedBlob *alternateCodeDirectory = csd_superblob_find_blob(decodedSuperblob, CSSLOT_ALTERNATE_CODEDIRECTORIES, NULL);
     if (!alternateCodeDirectory) {
         printf("Error: no alternate code directory found!\n");
-        free(appStoreSlice);
+        fat_free(appStoreFat);
         return -1;
     }
 
@@ -204,7 +167,7 @@ int extract_signature_blob_and_code_directory_from_binary(const char *inputPath,
     csd_blob_read(codeDirectory, 0, *codeDirectoryBlobLen, *codeDirectoryBlob);
 
     csd_superblob_free(decodedSuperblob);
-    free(appStoreSlice);
+    fat_free(appStoreFat);
 
     return 0;
 }
@@ -411,195 +374,199 @@ int update_signature_blob(CS_DecodedSuperBlob *superblob, void *appStoreSigBlob,
 
 int apply_coretrust_bypass(const char *machoPath, char *teamID, char *identifier, char *appStoreBinary)
 {
-    MachO *macho = macho_init_for_writing(machoPath);
-    if (!macho) return -1;
+    Fat *fat = fat_init_from_path(machoPath, FAT_OPEN_WRITABLE);
+    if (!fat) return -1;
 
-    if (macho_is_encrypted(macho)) {
-        printf("Error: MachO is encrypted, please use a decrypted app!\n");
-        macho_free(macho);
-        return 2;
-    }
-    
-    CS_SuperBlob *superblob = macho_read_code_signature(macho);
-    if (!superblob) {
-        printf("Error: no code signature found, please fake-sign the binary at minimum before running the bypass.\n");
-        return -1;
-    }
-
-    CS_DecodedSuperBlob *decodedSuperblob = csd_superblob_decode(superblob);
-    uint64_t originalCodeSignatureSize = BIG_TO_HOST(superblob->length);
-    free(superblob);
-
-    CS_DecodedBlob *realCodeDirBlob = NULL;
-    CS_DecodedBlob *mainCodeDirBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_CODEDIRECTORY, NULL);
-    CS_DecodedBlob *alternateCodeDirBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_ALTERNATE_CODEDIRECTORIES, NULL);
-
-    CS_DecodedBlob *entitlementsBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_ENTITLEMENTS, NULL);
-    CS_DecodedBlob *derEntitlementsBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_DER_ENTITLEMENTS, NULL);
-
-    if (!entitlementsBlob && !derEntitlementsBlob && macho->machHeader.filetype == MH_EXECUTE) {
-        printf("Warning: Unable to find existing entitlements blobs in executable MachO.\n");
-    }
-
-    if (!mainCodeDirBlob) {
-        printf("Error: Unable to find code directory, make sure the input binary is ad-hoc signed.\n");
-        return -1;
-    }
-
-    // We need to determine which code directory to transfer to the new binary
-    if (alternateCodeDirBlob) {
-        // If an alternate code directory exists, use that and remove the main one from the superblob
-        realCodeDirBlob = alternateCodeDirBlob;
-        csd_superblob_remove_blob(decodedSuperblob, mainCodeDirBlob);
-        csd_blob_free(mainCodeDirBlob);
-    }
-    else {
-        // Otherwise use the main code directory
-        realCodeDirBlob = mainCodeDirBlob;
-    }
-
-    if (csd_code_directory_get_hash_type(realCodeDirBlob) != CS_HASHTYPE_SHA256_256) {
-        printf("Error: Alternate code directory is not SHA256, bypass won't work!\n");
-        return -1;
-    }
-
-    printf("Applying App Store code directory...\n");
-
-    // Append real code directory as alternateCodeDirectory at the end of superblob
-    csd_superblob_remove_blob(decodedSuperblob, realCodeDirBlob);
-    csd_blob_set_type(realCodeDirBlob, CSSLOT_ALTERNATE_CODEDIRECTORIES);
-    csd_superblob_append_blob(decodedSuperblob, realCodeDirBlob);
-
-    // Extract blobs from App Store app if provided
-    void *appStoreSigBlob = NULL;
-    size_t appStoreSigBlobLen = 0;
-    void *appStoreBinaryCodeDirectoryBlob = NULL;
-    size_t appStoreBinaryCodeDirectoryBlobLen = 0;
-    if (appStoreBinary) {
-        extract_signature_blob_and_code_directory_from_binary(appStoreBinary, &appStoreSigBlob, &appStoreSigBlobLen, &appStoreBinaryCodeDirectoryBlob, &appStoreBinaryCodeDirectoryBlobLen);
-    }
-
-    if (!appStoreBinaryCodeDirectoryBlob) { appStoreBinaryCodeDirectoryBlob = AppStoreCodeDirectory; appStoreBinaryCodeDirectoryBlobLen = AppStoreCodeDirectory_len; }
-    if (!appStoreSigBlob) { appStoreSigBlob = AppStoreSignatureBlob; appStoreSigBlobLen = AppStoreSignatureBlob_len; }
-
-    // Insert AppStore code directory as main code directory at the start
-    CS_DecodedBlob *appStoreCodeDirectoryBlob = csd_blob_init(CSSLOT_CODEDIRECTORY, (CS_GenericBlob *)appStoreBinaryCodeDirectoryBlob);
-    csd_superblob_insert_blob_at_index(decodedSuperblob, appStoreCodeDirectoryBlob, 0);
-
-    printf("Adding new signature blob...\n");
-    CS_DecodedBlob *signatureBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_SIGNATURESLOT, NULL);
-    if (signatureBlob) {
-        // Remove existing signatureBlob if existant
-        csd_superblob_remove_blob(decodedSuperblob, signatureBlob);
-        csd_blob_free(signatureBlob);
-    }
-
-    // After Modification:
-    // 1. App Store CodeDirectory (SHA1)
-    // ?. Requirements
-    // ?. Entitlements
-    // ?. DER entitlements
-    // 5. Actual CodeDirectory (SHA256)
-
-    if (identifier) {
-        printf("Updating identifier...\n");
-        if (csd_code_directory_set_identifier(realCodeDirBlob, identifier) != 0) {
-            printf("Error: failed to set identifier\n");
-            return 1;
+    __block int ret = 0;
+    fat_enumerate_slices(fat, ^(MachO *macho, bool *stop){
+        if (macho_is_encrypted(macho)) {
+            printf("Error: MachO is encrypted, please use a decrypted app!\n");
+            ret = 2;
+            *stop = true;
+            return;
         }
-    }
+        
+        CS_SuperBlob *superblob = macho_read_code_signature(macho);
+        if (!superblob) {
+            printf("Error: no code signature found, please fake-sign the binary at minimum before running the bypass.\n");
+            ret = -1;
+            *stop = true;
+            return;
+        }
 
-    printf("Updating TeamID...\n");
+        CS_DecodedSuperBlob *decodedSuperblob = csd_superblob_decode(superblob);
+        uint64_t originalCodeSignatureSize = BIG_TO_HOST(superblob->length);
+        free(superblob);
 
-    // Get team ID from AppStore code directory
-    // For the bypass to work, both code directories need to have the same team ID
-    char *appStoreTeamID = csd_code_directory_copy_team_id(appStoreCodeDirectoryBlob, NULL);
-    if (!appStoreTeamID) {
-        printf("Error: Unable to determine App Store Team ID\n");
-        return -1;
-    }
+        CS_DecodedBlob *realCodeDirBlob = NULL;
+        CS_DecodedBlob *mainCodeDirBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_CODEDIRECTORY, NULL);
+        CS_DecodedBlob *alternateCodeDirBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_ALTERNATE_CODEDIRECTORIES, NULL);
 
-    // Set the team ID of the real code directory to the AppStore one
-    if (csd_code_directory_set_team_id(realCodeDirBlob, teamID ? teamID : appStoreTeamID) != 0) {
-        printf("Error: Failed to set Team ID\n");
-        return -1;
-    }
+        CS_DecodedBlob *entitlementsBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_ENTITLEMENTS, NULL);
+        CS_DecodedBlob *derEntitlementsBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_DER_ENTITLEMENTS, NULL);
 
-    printf("TeamID set to %s!\n", teamID ? teamID : appStoreTeamID);
-    if (appStoreTeamID) { free(appStoreTeamID); }
+        if (!entitlementsBlob && !derEntitlementsBlob && macho->machHeader.filetype == MH_EXECUTE) {
+            printf("Warning: Unable to find existing entitlements blobs in executable MachO.\n");
+        }
 
-    // Set flags to 0 to remove any problematic flags (such as the 'adhoc' flag in bit 2)
-    csd_code_directory_set_flags(realCodeDirBlob, 0);
+        if (!mainCodeDirBlob) {
+            printf("Error: Unable to find code directory, make sure the input binary is ad-hoc signed.\n");
+            ret = -1;
+            *stop = true;
+            return;
+        }
 
-    int ret = 0;
+        // We need to determine which code directory to transfer to the new binary
+        if (alternateCodeDirBlob) {
+            // If an alternate code directory exists, use that and remove the main one from the superblob
+            realCodeDirBlob = alternateCodeDirBlob;
+            csd_superblob_remove_blob(decodedSuperblob, mainCodeDirBlob);
+            csd_blob_free(mainCodeDirBlob);
+        }
+        else {
+            // Otherwise use the main code directory
+            realCodeDirBlob = mainCodeDirBlob;
+        }
 
-    // 6. Signature blob
-    printf("Doing initial signing to calculate size...\n");
-    ret = update_signature_blob(decodedSuperblob, appStoreSigBlob, appStoreSigBlobLen);
-    if(ret == -1) {
-        printf("Error: failed to create new signature blob!\n");
-        return -1;
-    }
+        if (csd_code_directory_get_hash_type(realCodeDirBlob) != CS_HASHTYPE_SHA256_256) {
+            printf("Error: Alternate code directory is not SHA256, bypass won't work!\n");
+            ret = -1;
+            *stop = true;
+            return;
+        }
 
-    printf("Encoding unsigned superblob...\n");
-    CS_SuperBlob *encodedSuperblobUnsigned = csd_superblob_encode(decodedSuperblob);
+        printf("Applying App Store code directory...\n");
 
-    printf("Updating load commands...\n");
-    if (update_load_commands_for_coretrust_bypass(macho, encodedSuperblobUnsigned, originalCodeSignatureSize) != 0) {
-        printf("Error: failed to update load commands!\n");
-        return -1;
-    }
-    free(encodedSuperblobUnsigned);
+        // Append real code directory as alternateCodeDirectory at the end of superblob
+        csd_superblob_remove_blob(decodedSuperblob, realCodeDirBlob);
+        csd_blob_set_type(realCodeDirBlob, CSSLOT_ALTERNATE_CODEDIRECTORIES);
+        csd_superblob_append_blob(decodedSuperblob, realCodeDirBlob);
 
-    printf("Updating code slot hashes...\n");
-    csd_code_directory_update_code_slots(realCodeDirBlob, macho);
+        // Extract blobs from App Store app if provided
+        void *appStoreSigBlob = NULL;
+        size_t appStoreSigBlobLen = 0;
+        void *appStoreBinaryCodeDirectoryBlob = NULL;
+        size_t appStoreBinaryCodeDirectoryBlobLen = 0;
+        if (appStoreBinary) {
+            extract_signature_blob_and_code_directory_from_binary(appStoreBinary, &appStoreSigBlob, &appStoreSigBlobLen, &appStoreBinaryCodeDirectoryBlob, &appStoreBinaryCodeDirectoryBlobLen);
+        }
 
-    printf("Signing binary...\n");
-    ret = update_signature_blob(decodedSuperblob, appStoreSigBlob, appStoreSigBlobLen);
-    if(ret == -1) {
-        printf("Error: failed to create new signature blob!\n");
-        return -1;
-    }
+        if (!appStoreBinaryCodeDirectoryBlob) { appStoreBinaryCodeDirectoryBlob = AppStoreCodeDirectory; appStoreBinaryCodeDirectoryBlobLen = AppStoreCodeDirectory_len; }
+        if (!appStoreSigBlob) { appStoreSigBlob = AppStoreSignatureBlob; appStoreSigBlobLen = AppStoreSignatureBlob_len; }
 
-    printf("Encoding signed superblob...\n");
-    CS_SuperBlob *newSuperblob = csd_superblob_encode(decodedSuperblob);
+        // Insert AppStore code directory as main code directory at the start
+        CS_DecodedBlob *appStoreCodeDirectoryBlob = csd_blob_init(CSSLOT_CODEDIRECTORY, (CS_GenericBlob *)appStoreBinaryCodeDirectoryBlob);
+        csd_superblob_insert_blob_at_index(decodedSuperblob, appStoreCodeDirectoryBlob, 0);
 
-    printf("Writing superblob to MachO...\n");
-    // Write the new signed superblob to the MachO
-    macho_replace_code_signature(macho, newSuperblob);
+        printf("Adding new signature blob...\n");
+        CS_DecodedBlob *signatureBlob = csd_superblob_find_blob(decodedSuperblob, CSSLOT_SIGNATURESLOT, NULL);
+        if (signatureBlob) {
+            // Remove existing signatureBlob if existant
+            csd_superblob_remove_blob(decodedSuperblob, signatureBlob);
+            csd_blob_free(signatureBlob);
+        }
 
-    csd_superblob_free(decodedSuperblob);
-    free(newSuperblob);
-    
-    macho_free(macho);
-    return 0;
+        // After Modification:
+        // 1. App Store CodeDirectory (SHA1)
+        // ?. Requirements
+        // ?. Entitlements
+        // ?. DER entitlements
+        // 5. Actual CodeDirectory (SHA256)
+
+        if (identifier) {
+            printf("Updating identifier...\n");
+            if (csd_code_directory_set_identifier(realCodeDirBlob, identifier) != 0) {
+                printf("Error: failed to set identifier\n");
+                ret = -1;
+                *stop = true;
+                return;
+            }
+        }
+
+        printf("Updating TeamID...\n");
+
+        // Get team ID from AppStore code directory
+        // For the bypass to work, both code directories need to have the same team ID
+        char *appStoreTeamID = csd_code_directory_copy_team_id(appStoreCodeDirectoryBlob, NULL);
+        if (!appStoreTeamID) {
+            printf("Error: Unable to determine App Store Team ID\n");
+            ret = -1;
+            *stop = true;
+            return;
+        }
+
+        // Set the team ID of the real code directory to the AppStore one
+        if (csd_code_directory_set_team_id(realCodeDirBlob, teamID ? teamID : appStoreTeamID) != 0) {
+            printf("Error: Failed to set Team ID\n");
+            ret = -1;
+            *stop = true;
+            return;
+        }
+
+        printf("TeamID set to %s!\n", teamID ? teamID : appStoreTeamID);
+        if (appStoreTeamID) { free(appStoreTeamID); }
+
+        // Set flags to 0 to remove any problematic flags (such as the 'adhoc' flag in bit 2)
+        csd_code_directory_set_flags(realCodeDirBlob, 0);
+
+        // 6. Signature blob
+        printf("Doing initial signing to calculate size...\n");
+        ret = update_signature_blob(decodedSuperblob, appStoreSigBlob, appStoreSigBlobLen);
+        if(ret == -1) {
+            printf("Error: failed to create new signature blob!\n");
+            *stop = true;
+            return;
+        }
+
+        printf("Encoding unsigned superblob...\n");
+        CS_SuperBlob *encodedSuperblobUnsigned = csd_superblob_encode(decodedSuperblob);
+
+        printf("Updating load commands...\n");
+        if (update_load_commands_for_coretrust_bypass(macho, encodedSuperblobUnsigned, originalCodeSignatureSize) != 0) {
+            printf("Error: failed to update load commands!\n");
+            ret = -1;
+            *stop = true;
+            return;
+        }
+        free(encodedSuperblobUnsigned);
+
+        printf("Updating code slot hashes...\n");
+        csd_code_directory_update_code_slots(realCodeDirBlob, macho);
+
+        printf("Signing binary...\n");
+        ret = update_signature_blob(decodedSuperblob, appStoreSigBlob, appStoreSigBlobLen);
+        if(ret == -1) {
+            printf("Error: failed to create new signature blob!\n");
+            *stop = true;
+            return;
+        }
+
+        printf("Encoding signed superblob...\n");
+        CS_SuperBlob *newSuperblob = csd_superblob_encode(decodedSuperblob);
+
+        printf("Writing superblob to MachO...\n");
+        // Write the new signed superblob to the MachO
+        macho_replace_code_signature(macho, newSuperblob);
+
+        csd_superblob_free(decodedSuperblob);
+        free(newSuperblob);
+    });
+
+    return ret;
 }
 
 int apply_coretrust_bypass_wrapper(const char *inputPath, const char *outputPath, char *teamID, char *identifier, char *appStoreBinary)
 {
-    char *machoPath = extract_preferred_slice(inputPath);
-    if (!machoPath) {
-        printf("Error: failed to extract preferred slice!\n");
-        return -1;
-    }
-    printf("extracted best slice to %s\n", machoPath);
-
-    int r = apply_coretrust_bypass(machoPath, teamID, identifier, appStoreBinary);
+    int r = copyfile(inputPath, outputPath, 0, COPYFILE_ALL | COPYFILE_UNLINK);
     if (r != 0) {
-        free(machoPath);
+        perror("copyfile");
         return r;
     }
-
-    r = copyfile(machoPath, outputPath, 0, COPYFILE_ALL | COPYFILE_MOVE | COPYFILE_UNLINK);
+    r = apply_coretrust_bypass(outputPath, teamID, identifier, appStoreBinary);
     if (r == 0) {
         chmod(outputPath, 0755);
         printf("Signed file! CoreTrust bypass eta now!!\n");
     }
-    else {
-        perror("copyfile");
-    }
-
-    free(machoPath);
     return r;
 }
 
@@ -631,7 +598,7 @@ int apply_coretrust_bypass_to_app_bundle(const char *appBundlePath, char *teamID
             }
         } else {
             // Process file
-            MemoryStream *stream = file_stream_init_from_path(fullpath, 0, 0, 0);
+            MemoryStream *stream = file_stream_init_from_path(fullpath, 0);
             if (!stream) {
                 printf("Error: failed to open file %s\n", fullpath);
                 continue;
@@ -647,7 +614,7 @@ int apply_coretrust_bypass_to_app_bundle(const char *appBundlePath, char *teamID
                     return r;
                 }
             }
-            memory_stream_free(stream);
+            memory_stream_release(stream);
         }
     }
 

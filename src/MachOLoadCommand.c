@@ -161,7 +161,6 @@ int update_load_commands_for_coretrust_bypass(MachO *macho, CS_SuperBlob *superb
     uint64_t sizeOfCodeSignature = BIG_TO_HOST(superblob->length);
 
     // Calculate how much padding we currently have
-    __block uint64_t blockPaddingSize = 0;
     __block uint64_t vmAddress = 0;
     __block uint64_t fileOffset = 0;
     macho_enumerate_load_commands(macho, ^(struct load_command loadCommand, uint64_t offset, void *cmd, bool *stop) {
@@ -169,7 +168,6 @@ int update_load_commands_for_coretrust_bypass(MachO *macho, CS_SuperBlob *superb
             struct segment_command_64 *segmentCommand = (struct segment_command_64 *)cmd;
             SEGMENT_COMMAND_64_APPLY_BYTE_ORDER(segmentCommand, LITTLE_TO_HOST_APPLIER);
             if (strcmp(segmentCommand->segname, "__LINKEDIT") == 0) {
-                blockPaddingSize = segmentCommand->filesize - originalCodeSignatureSize;
                 vmAddress = segmentCommand->vmaddr;
                 fileOffset = segmentCommand->fileoff;
                 *stop = true;
@@ -177,12 +175,12 @@ int update_load_commands_for_coretrust_bypass(MachO *macho, CS_SuperBlob *superb
         }
     });
 
-    if (blockPaddingSize == 0 || vmAddress == 0 || fileOffset == 0) {
+    if (vmAddress == 0 || fileOffset == 0) {
         printf("Error: failed to get existing values for __LINKEDIT segment.\n");
         return -1;
     }
 
-    uint64_t newSegmentSize = sizeOfCodeSignature + blockPaddingSize;
+    uint64_t newSegmentSize = sizeOfCodeSignature;
     uint64_t newVMSize = align_to_size(newSegmentSize, 0x4000);
 
     // Update the segment command

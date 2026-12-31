@@ -30,7 +30,7 @@ int memcmp_masked(const void *str1, const void *str2, unsigned char* mask, size_
     return 0;
 }
 
-uint64_t align_to_size(int size, int alignment)
+uint64_t align_to_size(uint64_t size, uint64_t alignment)
 {
     return (size + alignment - 1) & ~(alignment - 1);
 }

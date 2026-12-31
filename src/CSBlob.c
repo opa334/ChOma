@@ -9,6 +9,7 @@
 #include <mach-o/loader.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/param.h>
 
 const char *cs_blob_magic_to_string(uint32_t magic)
 {
@@ -133,30 +134,27 @@ int macho_replace_code_signature(MachO *macho, CS_SuperBlob *superblob)
     uint32_t csSegmentOffset = 0, csSegmentSize = 0;
     macho_find_code_signature_bounds(macho, &csSegmentOffset, &csSegmentSize);
 
-    uint32_t sizeOfCodeSignature = 0;
-    memory_stream_read(macho->stream, csSegmentOffset + offsetof(CS_SuperBlob, length), sizeof(sizeOfCodeSignature), &sizeOfCodeSignature);
-    sizeOfCodeSignature = BIG_TO_HOST(sizeOfCodeSignature);
+    uint32_t oldCSSize = 0;
+    macho_read_at_offset(macho, csSegmentOffset + offsetof(CS_SuperBlob, length), sizeof(oldCSSize), &oldCSSize);
+    oldCSSize = BIG_TO_HOST(oldCSSize);
 
-    uint64_t newCodeSignatureSize = BIG_TO_HOST(superblob->length);
+    uint64_t newCSSize = BIG_TO_HOST(superblob->length);
 
     // See how much space we have to write the new code signature
-    uint64_t entireFileSize = memory_stream_get_size(macho->stream);
-    uint64_t freeSpace = entireFileSize - csSegmentOffset;
-    uint64_t paddingSize = freeSpace - sizeOfCodeSignature;
+    uint64_t oldSize = memory_stream_get_size(macho->stream);
+    uint64_t freeSpace = oldSize - csSegmentOffset;
+    
+    MemoryStream *machOStream = macho_get_stream(macho);
+    uint64_t newSize = roundup(oldSize - freeSpace + newCSSize, 8);
 
-    if (newCodeSignatureSize >= freeSpace) {
-        macho_write_at_offset(macho, csSegmentOffset, newCodeSignatureSize, superblob);
-        uint8_t padding[paddingSize];
-        memset(padding, 0, paddingSize);
-        macho_write_at_offset(macho, csSegmentOffset + newCodeSignatureSize, paddingSize, padding);
-    } else if (newCodeSignatureSize < freeSpace) {
-        memory_stream_trim(macho_get_stream(macho), 0, entireFileSize - csSegmentOffset);
-        macho_write_at_offset(macho, csSegmentOffset, newCodeSignatureSize, superblob);
-        uint8_t padding[paddingSize];
-        memset(padding, 0, paddingSize);
-        macho_write_at_offset(macho, csSegmentOffset + newCodeSignatureSize, paddingSize, padding);
+    if (newSize > oldSize) {
+        memory_stream_expand(machOStream, 0, newSize - oldSize);
     }
-
+    else if (newSize < oldSize) {
+        memory_stream_trim(machOStream, 0, oldSize - newSize);
+    }
+    
+    macho_write_at_offset(macho, csSegmentOffset, newCSSize, superblob);
     return 0;
 }
 
@@ -242,7 +240,7 @@ void csd_blob_set_type(CS_DecodedBlob *blob, uint32_t type)
 void csd_blob_free(CS_DecodedBlob *blob)
 {
     if (blob->stream) {
-        memory_stream_free(blob->stream);
+        memory_stream_release(blob->stream);
     }
     free(blob);
 }

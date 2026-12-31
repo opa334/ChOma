@@ -61,16 +61,19 @@ int sign_macho(MachO *macho, const char *entitlements, char *teamID, char *ident
     CS_DecodedBlob *codeDir = csd_code_directory_init(macho, CS_HASHTYPE_SHA256_256, false);
     if (!codeDir) {
         printf("Error: failed to generate new code directory\n");
+        return 2;
     }
 
     if (identifier)  {
         if (csd_code_directory_set_identifier(codeDir, identifier) != 0) {
             printf("Error: failed to set identifier\n");
+            return 3;
         }
     }
     if (teamID)  {
         if (csd_code_directory_set_team_id(codeDir, teamID) != 0) {
             printf("Error: failed to set team ID\n");
+            return 4;
         }
     }
 
@@ -79,8 +82,14 @@ int sign_macho(MachO *macho, const char *entitlements, char *teamID, char *ident
     if (xmlEntitlements) csd_superblob_append_blob(decodedSuperblob, xmlEntitlements);
     if (derEntitlements) csd_superblob_append_blob(decodedSuperblob, derEntitlements);
 
-    csd_code_directory_update_code_slots(codeDir, macho);
-    csd_code_directory_update_special_slots(codeDir, xmlEntitlements, derEntitlements, NULL);
+    if (csd_code_directory_update_code_slots(codeDir, macho) != 0) {
+        printf("Error: failed to update code slots\n");
+        return 5;
+    }
+    if (csd_code_directory_update_special_slots(codeDir, xmlEntitlements, derEntitlements, NULL) != 0) {
+        printf("Error: failed to update special slots\n");
+        return 6;
+    }
     csd_code_directory_print_content(codeDir, macho, true, false);
 
     if (xmlEntitlements) csd_blob_free(xmlEntitlements);
@@ -114,7 +123,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    Fat *fat = fat_init_from_path(inputPath);
+    Fat *fat = fat_init_from_path(inputPath, 0);
     if (!fat) {
         printf("Error: failed to initialise fat structure.\n");
         return 1;

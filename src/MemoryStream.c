@@ -1,6 +1,26 @@
 #include "MemoryStream.h"
 #include "Util.h"
 
+#define TRANSIT_BUFFER_SIZE 0x1000
+
+MemoryStream *memory_stream_base_init(void)
+{
+    MemoryStream *stream = malloc(sizeof(MemoryStream));
+    if (!stream) return NULL;
+    memset(stream, 0, sizeof(MemoryStream));
+    stream->refcnt = 1;
+    return stream;
+}
+
+void memory_stream_register_for_size_changes(MemoryStream *stream, int (*willChangeSize)(void *, MemoryStream *, size_t), void (*didChangeSize)(void *, MemoryStream *, size_t), void *owningObject)
+{
+    if (stream) {
+        stream->willChangeSize = willChangeSize;
+        stream->didChangeSize = didChangeSize;
+        stream->owningObject = owningObject;
+    }
+}
+
 int memory_stream_read(MemoryStream *stream, uint64_t offset, size_t size, void *outBuf)
 {
     if (stream->read) {
@@ -74,7 +94,7 @@ int memory_stream_write_string(MemoryStream *stream, uint64_t offset, const char
 size_t memory_stream_get_size(MemoryStream *stream)
 {
     if (stream->getSize) {
-        size_t sizeOut;
+        size_t sizeOut = 0;
         if (stream->getSize(stream, &sizeOut) == 0) return sizeOut;
     }
     return MEMORY_STREAM_SIZE_INVALID;
@@ -93,7 +113,21 @@ uint32_t memory_stream_get_flags(MemoryStream *stream)
     return stream->flags;
 }
 
-void _memory_stream_clone(MemoryStream *clone, MemoryStream *stream)
+MemoryStream *memory_stream_create_substream(MemoryStream *stream, uint64_t offset, size_t size)
+{
+    if (stream->createSubstream) {
+        MemoryStream *substream = stream->createSubstream(stream, offset, size);
+        if (substream) {
+            stream->substreams = realloc(stream->substreams, sizeof(MemoryStream *) * ++stream->substreamCount);
+            stream->substreams[stream->substreamCount-1] = memory_stream_retain(substream);
+            return substream;
+        }
+    }
+
+    return NULL;
+}
+
+static void _memory_stream_clone(MemoryStream *clone, MemoryStream *stream)
 {
     clone->read = stream->read;
     clone->write = stream->write;
@@ -103,27 +137,15 @@ void _memory_stream_clone(MemoryStream *clone, MemoryStream *stream)
     clone->trim = stream->trim;
     clone->expand = stream->expand;
 
-    clone->softclone = stream->softclone;
-    clone->hardclone = stream->hardclone;
+    clone->createSubstream = stream->createSubstream;
+    clone->clone = stream->clone;
     clone->free = stream->free;
 }
 
-MemoryStream *memory_stream_softclone(MemoryStream *stream)
+MemoryStream *memory_stream_clone(MemoryStream *stream)
 {
-    if (stream->softclone) {
-        MemoryStream *clone = stream->softclone(stream);
-        if (clone) {
-            _memory_stream_clone(clone, stream);
-            return clone;
-        }
-    }
-    return NULL;
-}
-
-MemoryStream *memory_stream_hardclone(MemoryStream *stream)
-{
-    if (stream->hardclone) {
-        MemoryStream *clone = stream->hardclone(stream);
+    if (stream->clone) {
+        MemoryStream *clone = stream->clone(stream);
         if (clone) {
             _memory_stream_clone(clone, stream);
             return clone;
@@ -134,6 +156,8 @@ MemoryStream *memory_stream_hardclone(MemoryStream *stream)
 
 int memory_stream_trim(MemoryStream *stream, size_t trimAtStart, size_t trimAtEnd)
 {
+    if (trimAtStart == 0 && trimAtEnd == 0) return 0;
+
     if (stream->trim) {
         return stream->trim(stream, trimAtStart, trimAtEnd);
     }
@@ -142,27 +166,21 @@ int memory_stream_trim(MemoryStream *stream, size_t trimAtStart, size_t trimAtEn
 
 int memory_stream_expand(MemoryStream *stream, size_t expandAtStart, size_t expandAtEnd)
 {
+    if (expandAtStart == 0 && expandAtEnd == 0) return 0;
+
     if (stream->expand) {
         return stream->expand(stream, expandAtStart, expandAtEnd);
     }
     return -1;
 }
 
-void memory_stream_free(MemoryStream *stream)
-{
-    if (stream->free) {
-        stream->free(stream);
-    }
-    free(stream);
-}
-
-#define COPY_DATA_BUFFER_SIZE 0x4000
 int memory_stream_copy_data(MemoryStream *originStream, uint64_t originOffset, MemoryStream *targetStream, uint64_t targetOffset, size_t size)
 {
     size_t originSize = memory_stream_get_size(originStream);
     size_t targetSize = memory_stream_get_size(targetStream);
     if (originSize == MEMORY_STREAM_SIZE_INVALID || targetSize == MEMORY_STREAM_SIZE_INVALID) {
-        printf("Error: memory_stream_copy_data failed, invalid size detected\n");
+        printf("Error: memory_stream_copy_data failed, invalid size detected (%#zx %#zx)\n", originSize, targetSize);
+        abort();
         return -1;
     }
 
@@ -170,17 +188,17 @@ int memory_stream_copy_data(MemoryStream *originStream, uint64_t originOffset, M
         printf("Error: memory_stream_copy_data failed, originOffset OOB\n");
         return -1;
     }
-    if (targetOffset + size > targetSize && !(memory_stream_get_flags(targetStream) | MEMORY_STREAM_FLAG_AUTO_EXPAND)) {
+    if (targetOffset + size > targetSize && !(memory_stream_get_flags(targetStream) | MEMORY_STREAM_FLAG_AUTO_RESIZE)) {
         printf("Error: memory_stream_copy_data failed, targetOffset OOB\n");
         return -1;
     }
 
     bool backwards = (originStream == targetStream) && (targetOffset > originOffset);
 
-    uint8_t buffer[COPY_DATA_BUFFER_SIZE];
-    for (uint32_t copiedSize = 0; copiedSize < size; copiedSize += COPY_DATA_BUFFER_SIZE) {
-        uint32_t remainingSize = size - copiedSize;
-        uint32_t sizeToCopy = COPY_DATA_BUFFER_SIZE;
+    uint8_t buffer[TRANSIT_BUFFER_SIZE];
+    for (uint32_t copiedSize = 0; copiedSize < size; copiedSize += TRANSIT_BUFFER_SIZE) {
+        uint64_t remainingSize = size - copiedSize;
+        uint64_t sizeToCopy = TRANSIT_BUFFER_SIZE;
         if (remainingSize < sizeToCopy) {
             sizeToCopy = remainingSize;
         }
@@ -190,7 +208,7 @@ int memory_stream_copy_data(MemoryStream *originStream, uint64_t originOffset, M
 
         int rr = memory_stream_read(originStream, readOffset, sizeToCopy, buffer);
         if (rr != 0) {
-            printf("Error: memory_stream_copy_data failed on memory_stream_read (%d)\n", rr);
+            printf("Error: memory_stream_copy_data failed on memory_stream_read (%d)\n", rr); abort();
             return rr;
         }
         int wr = memory_stream_write(targetStream, writeOffset, sizeToCopy, buffer);
@@ -198,6 +216,23 @@ int memory_stream_copy_data(MemoryStream *originStream, uint64_t originOffset, M
             printf("Error: memory_stream_copy_data failed on memory_stream_write (%d)\n", wr);
             return rr;
         }
+    }
+
+    return 0;
+}
+
+int memory_stream_memset(MemoryStream *stream, uint64_t offset, char fill, size_t size)
+{
+    uint8_t buffer[TRANSIT_BUFFER_SIZE];
+    memset(buffer, fill, TRANSIT_BUFFER_SIZE);
+    for (uint32_t copiedSize = 0; copiedSize < size; copiedSize += TRANSIT_BUFFER_SIZE) {
+        uint64_t remainingSize = size - copiedSize;
+        uint64_t sizeToWrite = TRANSIT_BUFFER_SIZE;
+        if (remainingSize < sizeToWrite) {
+            sizeToWrite = remainingSize;
+        }
+
+        memory_stream_write(stream, offset + copiedSize, sizeToWrite, buffer);
     }
 
     return 0;
@@ -217,4 +252,29 @@ int memory_stream_find_memory(MemoryStream *stream, uint64_t searchStartOffset, 
         return true;
     });
     return r;
+}
+
+MemoryStream *memory_stream_retain(MemoryStream *stream)
+{
+    if (stream->refcnt == UINT32_MAX) abort();
+    stream->refcnt++;
+    return stream;
+}
+
+static void _memory_stream_free(MemoryStream *stream)
+{
+    for (uint32_t i = 0; i < stream->substreamCount; i++) {
+        memory_stream_release(stream->substreams[i]);
+    }
+    if (stream->free) {
+        stream->free(stream);
+    }
+    free(stream);
+}
+
+void memory_stream_release(MemoryStream *stream)
+{
+    if (stream->refcnt == 0) abort();
+    stream->refcnt--;
+    if (stream->refcnt == 0) _memory_stream_free(stream);
 }

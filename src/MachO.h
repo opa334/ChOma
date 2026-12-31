@@ -8,6 +8,9 @@
 #include "Fat.h"
 #include "DyldSharedCache.h"
 
+#define MACHO_OPEN_WRITABLE (1 << 0)
+#define MACHO_OPEN_CREATE   (1 << 1)
+
 typedef struct MachOSegment
 {
     struct segment_command_64 command;
@@ -25,8 +28,10 @@ typedef struct MachO {
     MemoryStream *stream;
     bool is32Bit;
     struct mach_header machHeader;
-    struct fat_arch_64 archDescriptor;
     uint64_t cachedBase;
+
+    Fat *containingFat;
+    struct fat_arch_64 archDescriptor;
 
     uint32_t filesetCount;
     FilesetMachO *filesetMachos;
@@ -75,11 +80,9 @@ int macho_enumerate_function_starts(MachO *macho, void (^enumeratorBlock)(uint64
 int macho_lookup_segment_by_addr(MachO *macho, uint64_t vmaddr, struct segment_command_64 *segmentOut);
 int macho_lookup_section_by_addr(MachO *macho, uint64_t vmaddr, struct section_64 *sectionOut);
 
-// Initialise a MachO object from a MemoryStream and it's corresponding Fat arch descriptor
-MachO *macho_init(MemoryStream *stream, struct fat_arch_64 archDescriptor);
-
-// Initialize a single slice macho for writing to it
-MachO *macho_init_for_writing(const char *filePath);
+MachO *macho_init_from_memory_stream(MemoryStream *stream);
+MachO *macho_init_from_path(const char *filePath, int flags);
+MachO *macho_init_from_fat_substream(Fat *fat, struct fat_arch_64 *archDescriptor, MemoryStream *stream);
 
 // Create an array of MachO objects from an array of paths
 MachO **macho_array_create_for_paths(char **inputPaths, int inputPathsCount);

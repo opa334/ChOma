@@ -1,7 +1,7 @@
 CC := clang
 
-CFLAGS ?= -Wall -Werror $(shell pkg-config --cflags libcrypto) -fPIC -Wno-pointer-to-int-cast -Wno-unused-command-line-argument -Wno-deprecated-declarations -framework CoreFoundation
-LDFLAGS ?= 
+CFLAGS ?= -Wall -Werror $(shell pkg-config --cflags libcrypto) -fPIC -Wno-pointer-to-int-cast -Wno-unused-command-line-argument -Wno-deprecated-declarations
+LDFLAGS ?= -framework CoreFoundation
 DYLIB_LDFLAGS ?= 
 
 DEBUG ?= 0
@@ -37,6 +37,7 @@ endif
 SRC_DIR := src
 
 HEADER_OUTPUT_DIR := $(OUTPUT_DIR)/include
+CLI_SRC_DIR := src/cli
 TESTS_SRC_DIR := tests
 TESTS_BUILD_DIR := $(BUILD_DIR)/tests
 TESTS_OUTPUT_DIR := $(OUTPUT_DIR)/tests
@@ -46,9 +47,12 @@ TESTS_DIR := build/tests
 
 STATIC_LIB := $(LIB_DIR)/$(LIB_NAME).a
 DYNAMIC_LIB := $(LIB_DIR)/$(LIB_NAME).dylib
+CLI_BIN := choma
 
 SRC_FILES := $(wildcard $(SRC_DIR)/*.c)
 OBJ_FILES := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRC_FILES))
+
+CLI_SRC_FILES := $(wildcard $(CLI_SRC_DIR)/*.c)
 
 ifeq ($(DISABLE_TESTS), 0)
 TESTS_SUBDIRS := $(wildcard $(TESTS_SRC_DIR)/*)
@@ -60,7 +64,7 @@ CHOMA_HEADERS_DST_DIR := $(HEADER_OUTPUT_DIR)/choma
 
 CHOMA_HEADERS := $(shell find $(CHOMA_HEADERS_SRC_DIR) -type f -name "*.h")
 
-all: $(STATIC_LIB) $(DYNAMIC_LIB) copy-choma-headers clean-test $(TESTS_BINARIES)
+all: $(STATIC_LIB) $(DYNAMIC_LIB) copy-choma-headers clean-test $(CLI_BIN) $(TESTS_BINARIES)
 
 $(STATIC_LIB): $(OBJ_FILES)
 	@mkdir -p $(LIB_DIR)
@@ -81,18 +85,16 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -c $< -o $@
 
+$(CLI_BIN): $(CLI_SRC_FILES)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(OUTPUT_DIR)/include $< -o $@ $(OUTPUT_DIR)/lib/libchoma.a
+
 ifeq ($(DISABLE_TESTS), 0)
+$(TESTS_OUTPUT_DIR)/%: $(TESTS_SRC_DIR)/%
+	@mkdir -p $(dir $@)
+	@rm -rf $@
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(OUTPUT_DIR)/include -o $@ $</*.c $(OUTPUT_DIR)/lib/libchoma.a
 ifeq ($(TARGET), ios)
-$(TESTS_OUTPUT_DIR)/%: $(TESTS_SRC_DIR)/%
-	@mkdir -p $(dir $@)
-	@rm -rf $@
-	$(CC) $(CFLAGS) $(LDFLAGS) -I$(OUTPUT_DIR)/include -o $@ $</*.c $(OUTPUT_DIR)/lib/libchoma.a
 	@ldid -Sexternal/ios/entitlements.plist $@
-else
-$(TESTS_OUTPUT_DIR)/%: $(TESTS_SRC_DIR)/%
-	@mkdir -p $(dir $@)
-	@rm -rf $@
-	$(CC) $(CFLAGS) $(LDFLAGS) -I$(OUTPUT_DIR)/include -o $@ $</*.c $(OUTPUT_DIR)/lib/libchoma.a
 endif
 endif
 
@@ -103,8 +105,11 @@ copy-choma-headers: $(CHOMA_HEADERS)
 
 clean-all: clean clean-output
 
-clean: clean-test
+clean: clean-test clean-cli
 	@rm -rf $(BUILD_DIR)/*
+
+clean-cli:
+	@rm -rf choma
 
 clean-test:
 	@rm -rf $(OUTPUT_DIR)/tests/*

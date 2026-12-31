@@ -73,7 +73,7 @@ int main(int argc, char *argv[]) {
 
     if (argument_exists(argc, argv, "-d")) {
         printf("Parsing code signature data.\n");
-        MemoryStream *stream = file_stream_init_from_path(get_argument_value(argc, argv, "-i"), 0, FILE_STREAM_SIZE_AUTO, 0);
+        MemoryStream *stream = file_stream_init_from_path(get_argument_value(argc, argv, "-i"), 0);
         if (!stream) {
             printf("Error: could not open file %s.\n", get_argument_value(argc, argv, "-i"));
             return -1;
@@ -87,13 +87,13 @@ int main(int argc, char *argv[]) {
         CS_DecodedSuperBlob *decodedSuperBlob = csd_superblob_decode(superblob);
         csd_superblob_print_content(decodedSuperBlob, NULL, argument_exists(argc, argv, "-s"), false);
         free(superblob);
-        memory_stream_free(stream);
+        memory_stream_release(stream);
         return 0;
     }
 
     // Initialise the Fat structure
     printf("Initialising Fat structure from %s.\n", inputPath);
-    Fat *fat = fat_init_from_path(inputPath);
+    Fat *fat = fat_init_from_path(inputPath, 0);
     if (!fat) return -1;
 
     for (int i = 0; i < fat->slicesCount; i++) {

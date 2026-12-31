@@ -11,60 +11,6 @@
 
 #define CPU_SUBTYPE_ARM64E_ABI_V2 0x80000000
 
-char *extract_preferred_slice(const char *fatPath)
-{
-    Fat *fat = fat_init_from_path(fatPath);
-    if (!fat) return NULL;
-    MachO *macho = fat_find_preferred_slice(fat);
-
-#if TARGET_OS_MAC && !TARGET_OS_IPHONE
-    if (!macho) {
-        // Check for arm64v8 first
-        macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_V8);
-        if (!macho) {
-            // If that fails, check for regular arm64
-            macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL);
-            if (!macho) {
-                // If that fails, check for arm64e with ABI v2
-                macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_ARM64E_ABI_V2);
-                if (!macho) {
-                    // If that fails, check for arm64e
-                    macho = fat_find_slice(fat, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E);
-                    if (!macho) {
-                        fat_free(fat);
-                        return NULL;
-                    }
-                }
-            }
-        }
-    }
-#else
-    if (!macho) {
-        fat_free(fat);
-        return NULL;
-    }
-#endif // TARGET_OS_MAC && !TARGET_OS_IPHONE
-
-    // Only re-sign MH_EXECUTE, MH_DYLIB, and MH_BUNDLE
-    if (macho->machHeader.filetype != MH_EXECUTE) {
-        printf("Error: MachO is not an executable! This is an unsupported MachO type for inserting a dylib.\n");
-        fat_free(fat);
-        return NULL;
-    }
-    
-    char *temp = strdup("/tmp/XXXXXX");
-    int fd = mkstemp(temp);
-
-    MemoryStream *outStream = file_stream_init_from_path(temp, 0, 0, FILE_STREAM_FLAG_WRITABLE | FILE_STREAM_FLAG_AUTO_EXPAND);
-    MemoryStream *machoStream = macho_get_stream(macho);
-    memory_stream_copy_data(machoStream, 0, outStream, 0, memory_stream_get_size(machoStream));
-
-    fat_free(fat);
-    memory_stream_free(outStream);
-    close(fd);
-    return temp;
-}
-
 int extract_blobs(CS_SuperBlob *superBlob, const char *dir)
 {
     CS_DecodedSuperBlob *decodedSuperblob = csd_superblob_decode(superBlob);
@@ -217,46 +163,43 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    char *slicePath = extract_preferred_slice(inputFile);
-    if (!slicePath) {
-        printf("Error: failed to extract preferred slice.\n");
-        return 1;
-    }
-
-    MachO *macho = macho_init_for_writing(slicePath);
-    if (!macho) {
-        printf("Error: failed to initialise MachO structure.\n");
-        return 1;
-    }
-
-    int r = 0;
-
-    bool isInserted = false, isSigned = false, enoughFreeSpace = false;
-    r = check_load_commands(macho, &isInserted, &isSigned, &enoughFreeSpace, dylibPath);
-
-    if (r || isInserted) goto out;
-    if (isSigned) {
-        printf("Warning: binary is signed, so you will need to re-sign after inserting the library.\n");
-    }
-    if (!enoughFreeSpace) {
-        printf("Error: no free space available for new load command.\n");
-        r = 1;
-        goto out;
-    }
-
-    r = insert_load_command(macho, dylibPath, weakDylib);
-    if (r) goto out;
-    r = copyfile(slicePath, replace ? inputFile : outputFile, 0, COPYFILE_ALL | COPYFILE_MOVE | COPYFILE_UNLINK);
-    if (r == 0) {
-        chmod(outputFile, 0755);
-        printf("Successfully inserted new load command.\n");
+    __block int r = 0;
+    if (replace) {
+        outputFile = inputFile;
     }
     else {
-        perror("copyfile");
+        r = copyfile(inputFile, outputFile, 0, COPYFILE_ALL | COPYFILE_MOVE | COPYFILE_UNLINK);
     }
 
-out:
-    macho_free(macho);
+    Fat *fat = fat_init_from_path(outputFile, FAT_OPEN_WRITABLE);
+    if (!fat) return 1;
+    
+    fat_enumerate_slices(fat, ^(MachO *macho, bool *stop){
+        bool isInserted = false, isSigned = false, enoughFreeSpace = false;
+        r = check_load_commands(macho, &isInserted, &isSigned, &enoughFreeSpace, dylibPath);
 
+        if (r || isInserted) {
+            *stop = true;
+            return;
+        }
+
+        if (isSigned) {
+            printf("Warning: binary is signed, so you will need to re-sign after inserting the library.\n");
+        }
+        if (!enoughFreeSpace) {
+            printf("Error: no free space available for new load command.\n");
+            r = 1;
+            *stop = true;
+            return;
+        }
+
+        r = insert_load_command(macho, dylibPath, weakDylib);
+        if (r) {
+            *stop = true;
+            return;
+        }
+    });
+
+    fat_free(fat);
     return r;
 }

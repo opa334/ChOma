@@ -45,6 +45,29 @@ void print_usage(char *executablePath) {
     exit(-1);
 }
 
+MachO **macho_array_create_for_paths(char **inputPaths, int inputPathsCount) {
+    Fat **fatArray = malloc(sizeof(Fat *) * inputPathsCount);
+    MachO **machoArray;
+    int sliceCount = 0;
+    for (int i = 0; i < inputPathsCount; i++) {
+        Fat *fat = fat_init_from_path(inputPaths[i], FAT_OPEN_WRITABLE);
+        if (!fat) {
+            printf("Error: failed to create Fat from file: %s\n", inputPaths[i]);
+            return NULL;
+        }
+        sliceCount += fat->slicesCount;
+        fatArray[i] = fat;
+    }
+    machoArray = malloc(sizeof(MachO *) * sliceCount);
+    for (int i = 0; i < inputPathsCount; i++) {
+        for (int j = 0; j < fatArray[i]->slicesCount; j++) {
+            machoArray[i] = fatArray[i]->slices[j];
+        }
+    }
+    return machoArray;
+}
+
+
 char **get_input_paths(int argc, char *argv[], int *inputPathsCount) {
     char **inputPaths = malloc(sizeof(char *) * argc);
     int count = 0;
@@ -64,7 +87,7 @@ char **get_input_paths(int argc, char *argv[], int *inputPathsCount) {
 }
 
 int main(int argc, char *argv[]) {
-    if (argument_exists(argc, argv, "-h")) {
+    /*if (argument_exists(argc, argv, "-h")) {
         print_usage(argv[0]);
         return -1;
     }
@@ -124,7 +147,7 @@ int main(int argc, char *argv[]) {
     FAT_HEADER_APPLY_BYTE_ORDER(&fatHeader, HOST_TO_BIG_APPLIER);
     uint64_t alignment = pow(2, ARM64_ALIGNMENT);
     uint64_t paddingSize = alignment - sizeof(struct fat_header) - (sizeof(struct fat_arch) * fat->slicesCount);
-    MemoryStream *stream = file_stream_init_from_path(outputPath, 0, FILE_STREAM_SIZE_AUTO, FILE_STREAM_FLAG_WRITABLE | FILE_STREAM_FLAG_AUTO_EXPAND);
+    MemoryStream *stream = file_stream_init_from_path(outputPath, FILE_STREAM_FLAG_WRITABLE | FILE_STREAM_FLAG_AUTO_RESIZE);
     memory_stream_write(stream, 0, sizeof(struct fat_header), &fatHeader);
 
     uint64_t lastSliceEnd = alignment;
@@ -164,8 +187,8 @@ int main(int argc, char *argv[]) {
 
     if (fat) fat_free(fat);
     if (machoArray) free(machoArray);
-    if (stream) memory_stream_free(stream);
-    if (inputPaths) free(inputPaths);
+    if (stream) memory_stream_release(stream);
+    if (inputPaths) free(inputPaths);*/
 
     return 0;
 }

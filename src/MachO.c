@@ -4,6 +4,7 @@
 #include "MachOByteOrder.h"
 #include "MachOLoadCommand.h"
 #include "MemoryStream.h"
+#include "MemorySubstream.h"
 
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -691,10 +692,9 @@ int macho_parse_fileset_machos(MachO *macho)
             filesetMacho->vmaddr = filesetCommand->vmaddr;
             filesetMacho->fileoff = filesetCommand->fileoff;
             
-            MemoryStream *subStream = memory_stream_softclone(macho->stream);
-            
-            // TODO: Also cut trim to the end of the macho, but for that we would need to determine it's size
-            memory_stream_trim(subStream, filesetCommand->fileoff, 0);
+            // TODO: Ideally we would pass the fileset macho's size here, but for that we would need to determine it's size
+            // We'd need a good solution for determining it after having the MachO object to change it
+            MemoryStream *subStream = memory_stream_create_substream(macho->stream, filesetCommand->fileoff, memory_stream_get_size(macho->stream) - filesetCommand->fileoff);
             filesetMacho->underlyingMachO = fat_init_from_memory_stream(subStream);
         }
     });
@@ -702,7 +702,7 @@ int macho_parse_fileset_machos(MachO *macho)
 
 int _macho_parse(MachO *macho)
 {
-    macho->is32Bit = (macho->archDescriptor.cpusubtype == CPU_SUBTYPE_ARM_V6 || macho->archDescriptor.cpusubtype == CPU_SUBTYPE_ARM_V7 || macho->archDescriptor.cpusubtype == CPU_SUBTYPE_ARM_V7S);
+    macho->is32Bit = (macho->machHeader.cpusubtype == CPU_SUBTYPE_ARM_V6 || macho->machHeader.cpusubtype == CPU_SUBTYPE_ARM_V7 || macho->machHeader.cpusubtype == CPU_SUBTYPE_ARM_V7S);
     if (macho->machHeader.sizeofcmds % (macho->is32Bit ? sizeof(uint32_t) : sizeof(uint64_t)) != 0) {
         printf("Error: sizeofcmds is not a multiple of %lu (%d).\n", macho->is32Bit ? sizeof(uint32_t) : sizeof(uint64_t), macho->machHeader.sizeofcmds);
         return -1;
@@ -712,14 +712,13 @@ int _macho_parse(MachO *macho)
     return 0;
 }
 
-MachO *macho_init(MemoryStream *stream, struct fat_arch_64 archDescriptor)
+MachO *macho_init_from_memory_stream(MemoryStream *stream)
 {
     MachO *macho = malloc(sizeof(MachO));
     if (!macho) return NULL;
     memset(macho, 0, sizeof(MachO));
 
-    macho->stream = stream;
-    macho->archDescriptor = archDescriptor;
+    macho->stream = memory_stream_retain(stream);
     if (macho_read_at_offset(macho, 0, sizeof(macho->machHeader), &macho->machHeader) != 0) goto fail;
     MACH_HEADER_APPLY_BYTE_ORDER(&macho->machHeader, LITTLE_TO_HOST_APPLIER);
 
@@ -737,55 +736,35 @@ fail:
     return NULL;
 }
 
-MachO *macho_init_for_writing(const char *filePath)
+MachO *macho_init_from_path(const char *filePath, int flags)
 {
-    MachO *macho = malloc(sizeof(MachO));
-    if (!macho) return NULL;
-    memset(macho, 0, sizeof(MachO));
+    int fileStreamFlags = 0;
+    if (flags & MACHO_OPEN_CREATE) {
+        fileStreamFlags |= 0; //TODO
+    }
+    if (flags & MACHO_OPEN_WRITABLE) {
+        fileStreamFlags |= FILE_STREAM_FLAG_WRITABLE;
+    }
 
-    macho->stream = file_stream_init_from_path(filePath, 0, FILE_STREAM_SIZE_AUTO, FILE_STREAM_FLAG_WRITABLE | FILE_STREAM_FLAG_AUTO_EXPAND);
-    if (!macho->stream) goto fail;
-
-    size_t fileSize = memory_stream_get_size(macho->stream);
-    memory_stream_read(macho->stream, 0, sizeof(struct mach_header), &macho->machHeader);
-    MACH_HEADER_APPLY_BYTE_ORDER(&macho->machHeader, HOST_TO_LITTLE_APPLIER);
-    if (macho->machHeader.magic != MH_MAGIC_64) goto fail;
-
-    macho->archDescriptor.cpusubtype = macho->machHeader.cpusubtype;
-    macho->archDescriptor.cputype = macho->machHeader.cputype;
-    macho->archDescriptor.offset = 0;
-    macho->archDescriptor.size = fileSize;
-    macho->archDescriptor.align = 0x4000;
-
-    if (_macho_parse(macho) != 0) goto fail;
-
-    return macho;
-
-fail:
-    macho_free(macho);
+    MemoryStream *stream = file_stream_init_from_path(filePath, fileStreamFlags);
+    if (stream) {
+        MachO *macho = macho_init_from_memory_stream(stream);
+        memory_stream_release(stream);
+        return macho;
+    }
     return NULL;
 }
 
-MachO **macho_array_create_for_paths(char **inputPaths, int inputPathsCount) {
-    Fat **fatArray = malloc(sizeof(Fat *) * inputPathsCount);
-    MachO **machoArray;
-    int sliceCount = 0;
-    for (int i = 0; i < inputPathsCount; i++) {
-        Fat *fat = fat_init_from_path(inputPaths[i]);
-        if (!fat) {
-            printf("Error: failed to create Fat from file: %s\n", inputPaths[i]);
-            return NULL;
-        }
-        sliceCount += fat->slicesCount;
-        fatArray[i] = fat;
+MachO *macho_init_from_fat_substream(Fat *fat, struct fat_arch_64 *archDescriptor, MemoryStream *stream)
+{
+    MachO *macho = macho_init_from_memory_stream(stream);
+    if (macho) {
+        macho->containingFat = fat;
+        memcpy(&macho->archDescriptor, archDescriptor, sizeof(macho->archDescriptor));
+        memory_substream_set_start_alignment(stream, (1 << macho->archDescriptor.align));
+        return macho;
     }
-    machoArray = malloc(sizeof(MachO *) * sliceCount);
-    for (int i = 0; i < inputPathsCount; i++) {
-        for (int j = 0; j < fatArray[i]->slicesCount; j++) {
-            machoArray[i] = fatArray[i]->slices[j];
-        }
-    }
-    return machoArray;
+    return NULL;
 }
 
 bool macho_is_encrypted(MachO *macho)
@@ -820,7 +799,7 @@ void macho_free(MachO *macho)
         free(macho->segments);
     }
     if (macho->stream) {
-        memory_stream_free(macho->stream);
+        memory_stream_release(macho->stream);
     }
     free(macho);
 }

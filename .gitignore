@@ -27,3 +27,6 @@ Payload/
 # Ignore some Xcode internal files
 xcuserdata
 .idea/
+
+# CLI
+choma

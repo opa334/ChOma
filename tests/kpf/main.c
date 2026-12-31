@@ -25,6 +25,7 @@ int main(int argc, char *argv[]) {
     if (!stream) return -1;
 
     Fat *fat = fat_init_from_memory_stream(stream);
+    memory_stream_release(stream);
     if (!fat) return -1;
 
     //Fat *fat = fat_init_from_path(argv[1]);
