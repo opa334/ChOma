@@ -34,6 +34,12 @@ uint32_t csd_code_directory_get_version(CS_DecodedBlob *codeDirBlob)
     return BIG_TO_HOST(version);
 }
 
+void csd_code_directory_set_version(CS_DecodedBlob *codeDirBlob, uint32_t version)
+{
+    uint32_t versionToSet = HOST_TO_BIG(version);
+    csd_blob_write(codeDirBlob, offsetof(CS_CodeDirectory, version), sizeof(versionToSet), &versionToSet);
+}
+
 void csd_code_directory_read_slot_hash(CS_DecodedBlob *codeDirBlob, MachO *macho, int slot, uint8_t *slotHashOut)
 {
     char codeDirData[cs_code_directory_get_size(csd_code_directory_get_version(codeDirBlob))];

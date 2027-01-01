@@ -83,6 +83,7 @@ enum CodeSignExecSegFlags {
 
 int cs_code_directory_get_size(int version);
 uint32_t csd_code_directory_get_version(CS_DecodedBlob *codeDirBlob);
+void csd_code_directory_set_version(CS_DecodedBlob *codeDirBlob, uint32_t version);
 
 char *csd_code_directory_copy_identifier(CS_DecodedBlob *codeDirBlob, uint32_t *offsetOut);
 char *csd_code_directory_copy_team_id(CS_DecodedBlob *codeDirBlob, uint32_t *offsetOut);
